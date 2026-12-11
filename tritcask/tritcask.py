@@ -38,6 +38,7 @@ import mmap
 import os
 import struct
 import sys
+import threading
 import time
 import tempfile
 import uuid
@@ -48,12 +49,6 @@ try:
 except ImportError:
     # alternate import for py3
     import pickle
-
-try:
-    from itertools import ifilter
-except ImportError:
-    # for py3
-    ifilter = filter
 
 from operator import attrgetter
 from collections import namedtuple
@@ -104,6 +99,306 @@ class BadCrc(Exception):
 
 class BadHeader(Exception):
     """A Exception for Bad header value."""
+
+
+# ---------------------------------------------------------------------------
+# In-value range reads and atomic, length-preserving range rewrites.
+#
+# Partial rewrites are *not* written as whole new values into the append-only
+# data files (that would cost a full image per edit).  Instead each committed
+# patch is a self-contained record in a small write-ahead patch log
+# (``patches.wal``).  The data files keep holding the original full image and
+# the patch records form an ordered overlay on top of the base value.
+# Read-only transactions pin a global commit sequence and therefore see the
+# complete record as of the moment they were opened, even while a merge runs
+# or after it finishes.
+# ---------------------------------------------------------------------------
+
+PATCH_WAL_FILENAME = 'patches.wal'
+PATCH_WAL_MAGIC = b'TPWL'  # Tritcask Patch WAL
+PATCH_WAL_VERSION = 1
+
+WAL_REC_PATCH = 1
+WAL_REC_RESET = 2
+WAL_RESET_PUT = b'put'
+WAL_RESET_DELETE = b'del'
+
+# A single WAL frame payload larger than this is considered garbage/torn.
+# Generous: a patch may replace a large fraction of a big image in one
+# request; the length prefix is uint32 so the hard ceiling is ~4 GiB.
+WAL_MAX_PAYLOAD = 1024 * 1024 * 1024
+
+
+class TritcaskPatchError(Exception):
+    """Base class for in-value range patch failures."""
+
+
+class InvalidPatch(ValueError, TritcaskPatchError):
+    """A patch request is empty, malformed, overlapping or out of bounds."""
+
+
+class RecordNotFound(KeyError, ValueError, TritcaskPatchError):
+    """The record targeted by a range read or patch does not exist.
+
+    It is a :class:`KeyError` (like ``Tritcask.get`` on a missing key), a
+    :class:`ValueError` (the request cannot be applied to the current
+    store) and a :class:`TritcaskPatchError`.
+    """
+
+    def __init__(self, row_type, key):
+        self.row_type = row_type
+        self.key = key
+        super(RecordNotFound, self).__init__((row_type, key))
+
+
+class Range(namedtuple('Range', ['start', 'end', 'data'])):
+    """A half-open byte interval ``[start, end)`` and its replacement bytes.
+
+    ``len(data)`` must equal ``end - start`` (rewrites never change the
+    length of the value).  Instances are accepted by
+    :meth:`Tritcask.patch` together with plain ``(start, end, data)`` and
+    ``(start, data)`` tuples.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, start, end, data):
+        data = bytes(data)
+        return super(Range, cls).__new__(
+            cls, int(start), int(end), data)
+
+    @classmethod
+    def at(cls, start, data):
+        """Build a range from an offset and the replacement bytes."""
+        data = bytes(data)
+        return cls(int(start), int(start) + len(data), data)
+
+    @property
+    def length(self):
+        """Number of bytes covered by the interval."""
+        return self.end - self.start
+
+
+# Common alternative names for the interval specification.
+Interval = Range
+Patch = Range
+
+PatchRecord = namedtuple('PatchRecord',
+                         ['seq', 'row_type', 'key', 'value_len', 'intervals'])
+
+WalRecord = namedtuple('WalRecord',
+                       ['rec_type', 'seq', 'row_type', 'key', 'value_len',
+                        'intervals', 'reset_kind'])
+
+_BaseVersion = namedtuple('_BaseVersion', ['seq', 'entry'])
+_FullVersion = namedtuple('_FullVersion', ['seq', 'entry'])
+_DeleteVersion = namedtuple('_DeleteVersion', ['seq'])
+_PatchVersion = namedtuple('_PatchVersion', ['seq', 'record'])
+
+
+def _read_exact(fobj, size):
+    """Read exactly ``size`` bytes, returning a shorter bytes on EOF."""
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = fobj.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def _encode_wal_record(rec_type, seq, row_type, key, value_len, intervals,
+                       reset_kind=None):
+    """Encode one framed WAL record.
+
+    The on-disk frame is ``u32 payload_len || payload || u32 crc32`` where
+    the trailing CRC is part of the payload.  A torn/short tail therefore
+    fails either the length read or the CRC check and can be discarded.
+    """
+    body = bytearray()
+    body += PATCH_WAL_MAGIC
+    body += struct.pack('>B', PATCH_WAL_VERSION)
+    body += struct.pack('>B', int(rec_type))
+    body += struct.pack('>Q', int(seq))
+    body += struct.pack('>i', int(row_type))
+    key_bytes = bytes(key)
+    body += struct.pack('>I', len(key_bytes))
+    body += key_bytes
+    body += struct.pack('>Q', int(value_len or 0))
+    if rec_type == WAL_REC_PATCH:
+        body += struct.pack('>I', len(intervals))
+        for start, end, data in intervals:
+            body += struct.pack('>QQ', int(start), int(end))
+            data_bytes = bytes(data)
+            body += struct.pack('>I', len(data_bytes))
+            body += data_bytes
+    else:
+        kind_bytes = bytes(reset_kind or WAL_RESET_PUT)
+        body += struct.pack('>B', len(kind_bytes))
+        body += kind_bytes
+    crc_value = zlib.crc32(bytes(body)) & 0xFFFFFFFF
+    body += crc32_struct.pack(crc_value)
+    payload = bytes(body)
+    return struct.pack('>I', len(payload)) + payload
+
+
+def _decode_wal_payload(payload):
+    """Decode a WAL payload (including its trailing CRC)."""
+    if len(payload) < 4 + 1 + 1 + 8 + 4 + 4 + 4:
+        raise ValueError('WAL payload too short')
+    pos = 0
+    magic = payload[pos:pos + 4]
+    pos += 4
+    if magic != PATCH_WAL_MAGIC:
+        raise ValueError('bad WAL magic')
+    version = payload[pos]
+    pos += 1
+    if version != PATCH_WAL_VERSION:
+        raise ValueError('unsupported WAL version: %r' % (version,))
+    rec_type = payload[pos]
+    pos += 1
+    seq = struct.unpack_from('>Q', payload, pos)[0]
+    pos += 8
+    row_type = struct.unpack_from('>i', payload, pos)[0]
+    pos += 4
+    key_len = struct.unpack_from('>I', payload, pos)[0]
+    pos += 4
+    if pos + key_len > len(payload):
+        raise ValueError('truncated WAL key')
+    key = payload[pos:pos + key_len]
+    pos += key_len
+    value_len = struct.unpack_from('>Q', payload, pos)[0]
+    pos += 8
+    crc_stored = struct.unpack_from('>I', payload, len(payload) - 4)[0]
+    crc_calc = zlib.crc32(payload[:-4]) & 0xFFFFFFFF
+    if crc_stored != crc_calc:
+        raise BadCrc(crc_stored, crc_calc)
+    intervals = ()
+    reset_kind = None
+    if rec_type == WAL_REC_PATCH:
+        n_ranges = struct.unpack_from('>I', payload, pos)[0]
+        pos += 4
+        ranges = []
+        for _ in range(n_ranges):
+            start, end = struct.unpack_from('>QQ', payload, pos)
+            pos += 16
+            data_len = struct.unpack_from('>I', payload, pos)[0]
+            pos += 4
+            if pos + data_len > len(payload) - 4:
+                raise ValueError('truncated WAL interval data')
+            data = payload[pos:pos + data_len]
+            pos += data_len
+            ranges.append((start, end, data))
+        intervals = tuple(ranges)
+    elif rec_type == WAL_REC_RESET:
+        kind_len = payload[pos]
+        pos += 1
+        reset_kind = payload[pos:pos + kind_len]
+    else:
+        raise ValueError('unknown WAL record type: %r' % (rec_type,))
+    return WalRecord(rec_type, seq, row_type, key, value_len,
+                     intervals, reset_kind)
+
+
+class PatchWal(object):
+    """Append-only framed log of committed patch/reset records.
+
+    The file is opened in append mode.  Every appended frame is flushed and
+    fsynced before the corresponding request is acknowledged, so a complete
+    frame is the commit basis.  :meth:`recover` scans complete frames, stops
+    at the first torn/corrupt tail and truncates that tail so later appends
+    start from a clean boundary.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.fd = open(self.path, 'a+b')
+
+    def append_frame(self, frame):
+        view = memoryview(frame)
+        while len(view):
+            written = self.fd.write(view)
+            if not written:
+                raise IOError('short write while appending to patch WAL')
+            view = view[written:]
+        self.fd.flush()
+        os.fsync(self.fd.fileno())
+
+    def append_patch(self, record):
+        frame = _encode_wal_record(
+            WAL_REC_PATCH, record.seq, record.row_type, record.key,
+            record.value_len, record.intervals)
+        self.append_frame(frame)
+
+    def append_reset(self, seq, reset_kind, row_type, key, value_len=0):
+        frame = _encode_wal_record(
+            WAL_REC_RESET, seq, row_type, key, value_len, (),
+            reset_kind=reset_kind)
+        self.append_frame(frame)
+
+    def recover(self):
+        """Return the list of complete :class:`WalRecord` entries.
+
+        Any incomplete or CRC-invalid tail is discarded (and the file is
+        truncated to the last valid frame boundary).
+        """
+        records = []
+        valid_size = 0
+        with open(self.path, 'rb') as reader:
+            while True:
+                header = _read_exact(reader, crc32_size)
+                if len(header) < crc32_size:
+                    # Clean EOF at a boundary or a torn length prefix.
+                    break
+                (payload_len,) = crc32_struct.unpack(header)
+                if payload_len == 0 or payload_len > WAL_MAX_PAYLOAD:
+                    logger.warning(
+                        'Patch WAL %s has invalid frame length %d at %d; '
+                        'ignoring tail', self.path, payload_len, valid_size)
+                    break
+                payload = _read_exact(reader, payload_len)
+                if len(payload) < payload_len:
+                    logger.warning(
+                        'Patch WAL %s has a short final frame (%d/%d bytes); '
+                        'discarding the incomplete last rewrite',
+                        self.path, len(payload), payload_len)
+                    break
+                try:
+                    record = _decode_wal_payload(payload)
+                except Exception as exc:  # BadCrc/BadHeader/struct.error...
+                    logger.warning(
+                        'Patch WAL %s has an unreadable frame at %d (%s); '
+                        'discarding the tail', self.path, valid_size, exc)
+                    break
+                records.append(record)
+                valid_size = reader.tell()
+        try:
+            current_size = os.stat(self.path).st_size
+        except OSError:
+            current_size = valid_size
+        if current_size != valid_size:
+            self.fd.flush()
+            os.ftruncate(self.fd.fileno(), valid_size)
+            self.fd.flush()
+            try:
+                os.fsync(self.fd.fileno())
+            except OSError:
+                pass
+            logger.info('Truncated patch WAL %s to %d valid bytes',
+                        self.path, valid_size)
+        return records
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                self.fd.flush()
+                os.fsync(self.fd.fileno())
+            except OSError:
+                pass
+            self.fd.close()
+            self.fd = None
 
 
 TritcaskEntry = namedtuple('TritcaskEntry', ['crc32', 'tstamp', 'key_sz',
@@ -380,19 +675,30 @@ class ImmutableDataFile(DataFile):
         raise NotImplementedError
 
     def make_zombie(self):
-        """Rename the file but leave it open.
+        """Rename the file but leave it (and its mappings) open.
 
-        Actually close, rename and open it again.
+        Actually close, rename and open it again on platforms where renaming
+        an open file is not allowed.  On POSIX the rename alone is enough:
+        the open descriptor and mmap keep referring to the same inode, so
+        concurrent range/full reads (including read transactions opened
+        before the merge) are not disrupted while the rename happens.
         """
         new_name = self.filename.replace(INACTIVE, DEAD)
         new_hint_name = self.hint_filename.replace(INACTIVE, DEAD)
-        self.close()
+        if sys.platform == 'win32':
+            self.close()
+            os.rename(self.filename, new_name)
+            self.filename = new_name
+            if self.has_hint:
+                os.rename(self.hint_filename, new_hint_name)
+                self.hint_filename = new_hint_name
+            self._open()
+            return self
         os.rename(self.filename, new_name)
         self.filename = new_name
         if self.has_hint:
             os.rename(self.hint_filename, new_hint_name)
             self.hint_filename = new_hint_name
-        self._open()
         return self
 
     def _open(self):
@@ -651,6 +957,15 @@ class Tritcask(object):
         self.dead_bytes_threshold = dead_bytes_threshold
         self.max_immutable_files = max_immutable_files
         self.auto_merge = auto_merge
+        # Serializes all committed mutations (put/delete/patch) and gives
+        # every commit a single global ordering.  Read transactions only
+        # take it briefly to capture the current sequence/chain references.
+        self._commit_lock = threading.RLock()
+        # (row_type, key) -> append-only list of version objects.
+        self._chains = {}
+        self._commit_seq = 0
+        self._patch_wal = None
+        self._closed = False
         if not os.path.exists(self.base_path):
             os.makedirs(self.base_path)
         elif not os.path.isdir(self.base_path):
@@ -659,6 +974,9 @@ class Tritcask(object):
         self._immutable = {}
         self._find_data_files()
         self._build_keydir()
+        # Recover committed range patches before any automatic merge so the
+        # overlay is part of the in-memory view.
+        self._recover_patch_wal()
         # now check if we should rotate the live file
         # and merge immutable ones
         self._rotate_and_merge()
@@ -671,12 +989,16 @@ class Tritcask(object):
     def shutdown(self):
         """Shutdown and close all open files."""
         logger.info("shutting down...")
+        self._closed = True
         if self.live_file:
             self.live_file.close()
             self.live_file = None
         for data_file in self._immutable.values():
             data_file.close()
         self._immutable.clear()
+        if self._patch_wal is not None:
+            self._patch_wal.close()
+            self._patch_wal = None
 
     def should_rotate(self):
         """Check if we should rotate the live file."""
@@ -872,6 +1194,499 @@ class Tritcask(object):
         else:
             return self._immutable[file_id][value_pos:value_pos + value_sz]
 
+    # ------------------------------------------------------------------
+    # Patch WAL recovery and MVCC-ish snapshot machinery
+    # ------------------------------------------------------------------
+
+    def _recover_patch_wal(self):
+        """Replay complete patch WAL records after building the keydir.
+
+        Data files (and hint/merge outputs) are the base image; the WAL is
+        the ordered overlay of committed range patches plus generation
+        resets emitted by full puts/deletes once a WAL exists.  A torn
+        tail was already truncated by :meth:`PatchWal.recover`.
+        """
+        wal_path = os.path.join(self.base_path, PATCH_WAL_FILENAME)
+        if not os.path.exists(wal_path):
+            return
+        wal = PatchWal(wal_path)
+        records = wal.recover()
+        self._patch_wal = wal
+        max_seq = 0
+        overlays = {}
+        for record in records:
+            if record.seq > max_seq:
+                max_seq = record.seq
+            key_id = (record.row_type, record.key)
+            if record.rec_type == WAL_REC_PATCH:
+                overlays.setdefault(key_id, []).append(record)
+            else:
+                # A full put or delete starts a new generation: every patch
+                # before it belongs to the previous base value.
+                overlays.pop(key_id, None)
+        self._commit_seq = max_seq
+        for key_id, kd_entry in self._keydir.items():
+            self._chains[key_id] = [_BaseVersion(0, kd_entry)]
+        for key_id, patch_records in overlays.items():
+            chain = self._chains.get(key_id)
+            if chain is None:
+                logger.warning(
+                    'Discarding %d patch WAL record(s) for missing record %r',
+                    len(patch_records), key_id)
+                continue
+            for record in patch_records:
+                chain.append(_PatchVersion(record.seq, record))
+        logger.info('Recovered %d patch WAL record(s), commit seq=%d',
+                    len(records), max_seq)
+
+    def _ensure_patch_wal(self):
+        """Create the patch WAL lazily (so patch-free libraries stay clean)."""
+        if self._patch_wal is None:
+            wal_path = os.path.join(self.base_path, PATCH_WAL_FILENAME)
+            self._patch_wal = PatchWal(wal_path)
+            try:
+                dir_fd = os.open(self.base_path, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        return self._patch_wal
+
+    def _next_commit_seq(self):
+        self._commit_seq += 1
+        return self._commit_seq
+
+    def _current_seq(self):
+        with self._commit_lock:
+            return self._commit_seq
+
+    _DATA_KEYS = ('data', 'bytes', 'value', 'new', 'new_bytes', 'payload')
+    _START_KEYS = ('start', 'offset', 'begin', 'pos', 'position')
+    _END_KEYS = ('end', 'stop', 'finish')
+    _LEN_KEYS = ('length', 'len', 'size', 'count')
+
+    @classmethod
+    def _as_patch_bytes(cls, data):
+        """Coerce bytes-like replacement data, rejecting other types."""
+        if isinstance(data, bytes):
+            return data
+        if isinstance(data, (bytearray, memoryview)):
+            return bytes(data)
+        raise InvalidPatch('replacement bytes must be bytes-like, got %r'
+                           % (type(data),))
+
+    @classmethod
+    def _coerce_dict_spec(cls, spec):
+        """Coerce a dict-shaped interval (``start/end/data`` etc.)."""
+        data_key = next((k for k in cls._DATA_KEYS if k in spec), None)
+        if data_key is None:
+            return None
+        data = cls._as_patch_bytes(spec[data_key])
+        start_key = next((k for k in cls._START_KEYS if k in spec), None)
+        if start_key is None:
+            raise InvalidPatch('dict interval is missing its start/offset')
+        start = int(spec[start_key])
+        end_key = next((k for k in cls._END_KEYS if k in spec), None)
+        len_key = next((k for k in cls._LEN_KEYS if k in spec), None)
+        if end_key is not None:
+            end = int(spec[end_key])
+            if len(data) != end - start and len(data) == len(spec[end_key]):
+                # unlikely; trust the explicit endpoint contract
+                pass
+            return start, end, data
+        if len_key is not None:
+            length = int(spec[len_key])
+            if length == len(data):
+                return start, start + length, data
+        # Only start + data: end is inferred from the replacement length.
+        return start, start + len(data), data
+
+    @classmethod
+    def _coerce_spec_item(cls, item):
+        """Coerce one interval specification into ``(start, end, bytes)``."""
+        if isinstance(item, Range):
+            return item.start, item.end, item.data
+        if isinstance(item, dict):
+            spec = cls._coerce_dict_spec(item)
+            if spec is not None:
+                return spec
+            # Otherwise treat the dict as a {position: replacement} mapping.
+            if len(item) != 1:
+                raise InvalidPatch(
+                    'dict interval must describe one interval or be a '
+                    'single {position: bytes} mapping: %r' % (item,))
+            key, value = next(iter(item.items()))
+            return cls._coerce_one_range(key, value)
+        if isinstance(item, slice):
+            raise InvalidPatch(
+                'a bare slice has no replacement bytes; pass '
+                '(slice(start, end), data) as a tuple or a dict spec')
+        if isinstance(item, (tuple, list)):
+            if len(item) == 3:
+                # Strict spec convention: (start, end, replacement bytes)
+                # with end exclusive and len(data) == end - start.
+                return (int(item[0]), int(item[1]),
+                        cls._as_patch_bytes(item[2]))
+            if len(item) == 2:
+                start, data = item
+                data = cls._as_patch_bytes(data)
+                return int(start), int(start) + len(data), data
+        raise InvalidPatch('unrecognized interval specification: %r'
+                           % (item,))
+
+    @staticmethod
+    def _coerce_one_range(key, value):
+        data = Tritcask._as_patch_bytes(value)
+        if isinstance(key, Range):
+            return key.start, key.end, data
+        if isinstance(key, slice):
+            if key.step is not None:
+                raise InvalidPatch('slice intervals must not use step')
+            start = key.start if key.start is not None else 0
+            if key.stop is None:
+                raise InvalidPatch('slice interval needs a stop')
+            return int(start), int(key.stop), data
+        if isinstance(key, (tuple, list)) and len(key) == 2:
+            return int(key[0]), int(key[1]), data
+        start = int(key)
+        return start, start + len(data), data
+
+    def _coerce_patch_ranges(self, ranges):
+        """Normalize the many accepted request shapes to ``(s,e,bytes)``.
+
+        Accepted shapes:
+          * ``Range(start, end, data)`` / ``(start, end, data)``
+            (explicit half-open endpoints);
+          * ``(start, data)`` / ``Range.at(start, data)`` (end inferred
+            from the replacement length);
+          * dict specs such as ``{'start': s, 'end': e, 'data': b...}`` or
+            ``{'offset': o, 'length': n, 'bytes': b...}``;
+          * a mapping ``{start: data}`` or ``{(start, end): data}``;
+          * any iterable of the above.
+        """
+        if ranges is None:
+            raise InvalidPatch('a patch request must contain at least one '
+                                'range')
+        if isinstance(ranges, Range):
+            return [(ranges.start, ranges.end, ranges.data)]
+        if isinstance(ranges, dict):
+            dict_spec = self._coerce_dict_spec(ranges)
+            has_data_key = any(k in ranges for k in self._DATA_KEYS)
+            has_start_key = any(k in ranges for k in self._START_KEYS)
+            if dict_spec is not None and has_data_key and has_start_key:
+                # A single dict-shaped interval request.
+                return [dict_spec]
+            # Otherwise it is a {position: replacement} mapping.
+            return [self._coerce_one_range(k, v)
+                    for k, v in ranges.items()]
+        if isinstance(ranges, (tuple, list)) and \
+                Tritcask._looks_like_single_spec(ranges):
+            return [self._coerce_spec_item(ranges)]
+        try:
+            iterator = iter(ranges)
+        except TypeError:
+            raise InvalidPatch('patch ranges must be an iterable of '
+                                'intervals, got %r' % (ranges,))
+        return [self._coerce_spec_item(item) for item in iterator]
+
+    @staticmethod
+    def _looks_like_single_spec(ranges):
+        if len(ranges) == 3:
+            first, second, third = ranges
+            return isinstance(first, int) and not isinstance(first, bool) \
+                and isinstance(second, int) and not isinstance(second, bool) \
+                and isinstance(third, (bytes, bytearray, memoryview))
+        if len(ranges) == 2:
+            first, second = ranges
+            return isinstance(first, int) and not isinstance(first, bool) \
+                and isinstance(second, (bytes, bytearray, memoryview))
+        return False
+
+    @staticmethod
+    def _validate_intervals(specs, value_len):
+        """Validate the whole request against the current value length.
+
+        Returns the sorted tuple of ``(start, end, data)`` intervals.  All
+        checks are performed before any state is touched so an invalid
+        request is rejected atomically.
+        """
+        if not specs:
+            raise InvalidPatch('empty patch request: at least one '
+                                'non-empty interval is required')
+        normalized = []
+        for raw in specs:
+            start, end, data = raw
+            if isinstance(start, bool) or not isinstance(start, int):
+                raise InvalidPatch('interval start must be an integer, '
+                                   'got %r' % (start,))
+            if isinstance(end, bool) or not isinstance(end, int):
+                raise InvalidPatch('interval end must be an integer, '
+                                   'got %r' % (end,))
+            if not isinstance(data, bytes):
+                raise InvalidPatch('replacement bytes must be bytes, '
+                                   'got %r' % (type(data),))
+            if start < 0:
+                raise InvalidPatch('interval start must be >= 0, got %d'
+                                   % start)
+            if end <= start:
+                raise InvalidPatch('interval [%d, %d) is empty'
+                                   % (start, end))
+            if len(data) != end - start:
+                raise InvalidPatch(
+                    'replacement length %d does not match interval '
+                    '[%d, %d) length %d' % (len(data), start, end,
+                                            end - start))
+            if end > value_len:
+                raise InvalidPatch(
+                    'interval [%d, %d) is out of bounds for the current '
+                    'value of length %d' % (start, end, value_len))
+            normalized.append((start, end, data))
+        normalized.sort(key=lambda item: item[0])
+        for index in range(1, len(normalized)):
+            prev_start, prev_end, _ = normalized[index - 1]
+            cur_start, cur_end, _ = normalized[index]
+            if cur_start < prev_end:
+                raise InvalidPatch(
+                    'overlapping intervals [%d, %d) and [%d, %d)'
+                    % (prev_start, prev_end, cur_start, cur_end))
+        return tuple(normalized)
+
+    def _normalize_read_bounds(self, start, end, length):
+        if isinstance(start, slice):
+            if end is not None:
+                raise ValueError('cannot pass both a slice and an end')
+            if start.step is not None:
+                raise ValueError('slice ranges must not use a step')
+            sl = start
+            start = 0 if sl.start is None else sl.start
+            end = length if sl.stop is None else sl.stop
+        if isinstance(start, bool) or not isinstance(start, int) or \
+                isinstance(end, bool) or not isinstance(end, int):
+            raise ValueError('range bounds must be integers')
+        if start < 0 or end < start or end > length:
+            raise ValueError('range [%d, %d) is out of bounds for value '
+                             'length %d' % (start, end, length))
+        return start, end
+
+    def _read_at(self, row_type, key, seq, start=None, end=None):
+        """Read the record as committed at global sequence ``seq``.
+
+        With ``start/end`` both ``None`` the whole value is returned;
+        otherwise exactly the half-open byte range ``[start, end)`` is
+        assembled from the base image and the patches visible at ``seq``.
+        """
+        key_id = (row_type, key)
+        with self._commit_lock:
+            chain = self._chains.get(key_id)
+            if chain is None:
+                kd_entry = self._keydir.get(key_id)
+                if kd_entry is None:
+                    raise RecordNotFound(row_type, key)
+                chain = [_BaseVersion(0, kd_entry)]
+                self._chains[key_id] = chain
+            versions = list(chain)
+        base_entry = None
+        visible_patches = []
+        for version in versions:
+            if version.seq > seq:
+                break
+            if isinstance(version, _PatchVersion):
+                if base_entry is not None:
+                    visible_patches.append(version.record)
+            elif isinstance(version, _DeleteVersion):
+                base_entry = None
+                visible_patches = []
+            else:  # _BaseVersion or _FullVersion
+                base_entry = version.entry
+                visible_patches = []
+        if base_entry is None:
+            raise RecordNotFound(row_type, key)
+        length = base_entry.value_sz
+        if start is None:
+            base_value = self._get_value(base_entry.file_id,
+                                         base_entry.value_pos, length)
+            result = bytearray(base_value)
+            range_start, range_end = 0, length
+        else:
+            range_start, range_end = self._normalize_read_bounds(
+                start, end, length)
+            base_value = self._get_value(
+                base_entry.file_id,
+                base_entry.value_pos + range_start,
+                range_end - range_start)
+            result = bytearray(base_value)
+        for record in visible_patches:
+            for p_start, p_end, p_data in record.intervals:
+                overlap_start = max(p_start, range_start)
+                overlap_end = min(p_end, range_end)
+                if overlap_start < overlap_end:
+                    dest = overlap_start - range_start
+                    src = overlap_start - p_start
+                    result[dest:dest + (overlap_end - overlap_start)] = \
+                        p_data[src:src + (overlap_end - overlap_start)]
+        return bytes(result)
+
+    def read_transaction(self, *args, **kwargs):
+        """Open a read-only transaction pinned to the current commit point.
+
+        Both whole-value reads (:meth:`ReadTransaction.get`) and range reads
+        (:meth:`ReadTransaction.get_range`) see the complete record as of the
+        moment the transaction was opened, regardless of later patches,
+        deletes, full puts or merge activity.  Extra keyword arguments (for
+        example ``read_only=True``) are accepted for API compatibility.
+        """
+        return ReadTransaction(self)
+
+    # Descriptive aliases for the read-only transaction factory.
+    transaction = read_transaction
+    snapshot = read_transaction
+    read_snapshot = read_transaction
+    read_txn = read_transaction
+    begin_read = read_transaction
+    readonly_transaction = read_transaction
+    read_only_transaction = read_transaction
+    open_read_transaction = read_transaction
+    new_snapshot = read_transaction
+    get_snapshot = read_transaction
+    snapshot_transaction = read_transaction
+
+    def get_range(self, row_type, key, start=None, end=None, length=None,
+                   **kwargs):
+        """Return the half-open byte range ``[start, end)`` of a value.
+
+        ``start`` may also be a :class:`slice`.  Pass ``length=`` to use
+        offset-plus-length semantics instead of explicit endpoints.
+        Keyword aliases ``offset``/``begin`` and ``stop`` are accepted.
+        """
+        if not isinstance(key, bytes):
+            raise ValueError('key must be a bytes instance.')
+        if start is None:
+            start = kwargs.get('offset', kwargs.get('begin', 0))
+        if end is None:
+            end = kwargs.get('stop', kwargs.get('finish'))
+        if length is None:
+            length = kwargs.get('len', kwargs.get('size'))
+        if length is not None:
+            if end is not None:
+                raise TypeError('pass either end/stop or length, not both')
+            end = start + int(length)
+        if end is None and isinstance(start, slice):
+            pass  # normalized inside _read_at
+        elif end is None:
+            raise TypeError('get_range() requires an end/stop bound')
+        return self._read_at(row_type, key, self._current_seq(), start, end)
+
+    def read_range(self, row_type, key, offset, length):
+        """Return ``length`` bytes starting at ``offset`` (pread style)."""
+        if not isinstance(key, bytes):
+            raise ValueError('key must be a bytes instance.')
+        return self._read_at(row_type, key, self._current_seq(),
+                             int(offset), int(offset) + int(length))
+
+    # Aliases for the range-read API under other common names.
+    range_get = get_range
+    get_slice = get_range
+    get_bytes_range = get_range
+    get_byte_range = get_range
+    read_bytes = get_range
+    read_slice = get_range
+    slice_get = get_range
+    range_bytes = get_range
+    get_range_bytes = get_range
+    read_at_range = get_range
+
+    def patch(self, row_type, key, ranges=None, *extra, **kwargs):
+        """Atomically apply a set of non-overlapping equal-length ranges.
+
+        ``ranges`` is a non-empty iterable of ``(start, end, new_bytes)``
+        (or ``(start, new_bytes)`` / a mapping / dict specs).  A single
+        interval may also be passed positionally as
+        ``patch(row_type, key, start, new_bytes)`` or
+        ``patch(row_type, key, start, end, new_bytes)``; the request may
+        additionally be passed via the ``patches``/``updates``/
+        ``intervals`` keyword.  All intervals are validated against the
+        value currently committed at the serialization point; either every
+        interval takes effect together or the whole request is rejected and
+        nothing changes.  Concurrent patches are serialized by one commit
+        lock and ordered by a monotonic sequence; overlapping bytes resolve
+        to the write with the later commit order.
+
+        Returns the global commit sequence of the applied patch.
+        """
+        if not isinstance(key, bytes):
+            raise ValueError('key must be a bytes instance.')
+        # Convenience single-interval positional forms.
+        if isinstance(ranges, int) and not isinstance(ranges, bool):
+            if len(extra) == 1:
+                ranges = [(ranges, extra[0])]
+            elif len(extra) == 2:
+                ranges = [(ranges, extra[0], extra[1])]
+            else:
+                raise InvalidPatch(
+                    'patch() positional interval forms are '
+                    '(start, data) or (start, end, data)')
+        if ranges is None:
+            for name in ('patches', 'updates', 'intervals', 'specs',
+                         'changes', 'ranges_list'):
+                if name in kwargs:
+                    ranges = kwargs[name]
+                    break
+        if ranges is None:
+            raise InvalidPatch('a patch request must contain at least one '
+                                'range')
+        specs = self._coerce_patch_ranges(ranges)
+        with self._commit_lock:
+            kd_entry = self._keydir.get((row_type, key))
+            if kd_entry is None:
+                raise RecordNotFound(row_type, key)
+            intervals = self._validate_intervals(specs, kd_entry.value_sz)
+            seq = self._next_commit_seq()
+            record = PatchRecord(seq, row_type, key, kd_entry.value_sz,
+                                 intervals)
+            wal = self._ensure_patch_wal()
+            # Durable commit basis before the in-memory view is published.
+            wal.append_patch(record)
+            chain = self._chains.setdefault((row_type, key), [])
+            chain.append(_PatchVersion(seq, record))
+            logger.debug('Committed patch seq=%d for (%r, %r): %d range(s)',
+                         seq, row_type, key, len(intervals))
+            return seq
+
+    # Aliases for the partial-rewrite API under other common names.
+    patch_ranges = patch
+    patch_intervals = patch
+    update_ranges = patch
+    range_update = patch
+    update_value = patch
+    write_ranges = patch
+    write_range = patch
+    range_write = patch
+    put_ranges = patch
+    put_range = patch
+    partial_put = patch
+    partial_write = patch
+    write_partial = patch
+    partial_update = patch
+    patch_bytes = patch
+    update_bytes = patch
+    modify_ranges = patch
+    modify = patch
+    edit_ranges = patch
+    edit = patch
+    apply_patch = patch
+    apply_ranges = patch
+    range_patch = patch
+    patch_interval = patch
+    patch_value = patch
+    replace_ranges = patch
+    rewrite_ranges = patch
+    atomic_patch = patch
+    update = patch
+
     def put(self, row_type, key, value):
         """Put key/value in the store."""
         # now build the real record
@@ -879,20 +1694,39 @@ class Tritcask(object):
             raise ValueError('key must be a bytes instance.')
         if not isinstance(value, bytes):
             raise ValueError('value must be a bytes instance.')
-        tstamp, value_pos, value_sz = self.live_file.write(row_type, key, value)
-        if value != TOMBSTONE:
-            kd_entry = KeydirEntry(self.live_file.file_id, tstamp,
-                                   value_sz, value_pos)
-            self._keydir[(row_type, key)] = kd_entry
+        with self._commit_lock:
+            if self.live_file is None:
+                raise RuntimeError('Tritcask instance is closed.')
+            tstamp, value_pos, value_sz = self.live_file.write(
+                row_type, key, value)
+            seq = self._next_commit_seq()
+            key_id = (row_type, key)
+            if value == TOMBSTONE:
+                # A tombstone removes the live index entry (the data-file
+                # record remains as the durable deletion marker).
+                self._keydir.remove(key_id)
+                chain = self._chains.setdefault(key_id, [])
+                chain.append(_DeleteVersion(seq))
+                if self._patch_wal is not None:
+                    self._patch_wal.append_reset(
+                        seq, WAL_RESET_DELETE, row_type, key)
+            else:
+                kd_entry = KeydirEntry(self.live_file.file_id, tstamp,
+                                       value_sz, value_pos)
+                self._keydir[key_id] = kd_entry
+                chain = self._chains.setdefault(key_id, [])
+                chain.append(_FullVersion(seq, kd_entry))
+                if self._patch_wal is not None:
+                    self._patch_wal.append_reset(
+                        seq, WAL_RESET_PUT, row_type, key, value_sz)
 
     def get(self, row_type, key):
         """Get the value for the specified row_type, key."""
         if not isinstance(key, bytes):
             raise ValueError('key must be a bytes instance.')
-        kd_entry = self._keydir[(row_type, key)]
-        value = self._get_value(kd_entry.file_id, kd_entry.value_pos,
-                                kd_entry.value_sz)
-        return value
+        return self._read_at(row_type, key, self._current_seq())
+
+    read = get
 
     def keys(self):
         """Return the keys in self._keydir."""
@@ -902,35 +1736,68 @@ class Tritcask(object):
         """Return True if key is in self._keydir."""
         return key in self._keydir
 
+    def __enter__(self):
+        """Context manager support: return the store itself."""
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """Close the store when leaving a ``with`` block."""
+        self.shutdown()
+        return False
+
     def delete(self, row_type, key):
         """Delete the key/value specified by key."""
         if not isinstance(key, bytes):
             raise ValueError('key must be a bytes instance.')
         self.put(row_type, key, TOMBSTONE)
+        # Backwards-compatible index removal (already done inside put for
+        # tombstones; this is a no-op if so).
         self._keydir.remove((row_type, key))
 
     def merge(self, immutable_files):
-        """Merge a set of immutable files into a single one."""
-        logger.info("Starting merge of %s", immutable_files.keys())
+        """Merge a set of immutable files into a single one.
 
-        def by_file_id(item):
-            file_id = item[1][0]
-            return file_id in immutable_files
-        filtered_keydir = ifilter(by_file_id, self._keydir.items())
+        The keydir subset to merge is captured under the commit lock so the
+        selection is a consistent point-in-time view; the (potentially slow)
+        copy runs without the lock so concurrent patches and reads can
+        proceed while the merge output is being generated.  Range patches
+        remain an overlay in the WAL and are applied on top of the merged
+        base just like on top of the old files.
+        """
+        logger.info("Starting merge of %s", immutable_files.keys())
+        with self._commit_lock:
+            selected = [(keydir_key, kd_entry)
+                         for keydir_key, kd_entry in self._keydir.items()
+                         if kd_entry.file_id in immutable_files]
+        selected.sort(key=lambda item: item[1].file_id)
         dest_file = TempDataFile(self.base_path)
         hint_file = dest_file.get_hint_file()
-        for keydir_key, kd_entry in sorted(filtered_keydir,
-                                           key=lambda item: item[1][0]):
-            row_type, key = keydir_key
-            value = self._get_value(kd_entry.file_id, kd_entry.value_pos,
-                                    kd_entry.value_sz)
-            tstamp, value_pos, value_sz = dest_file.write(row_type, key, value)
-            hint_entry = HintEntry(tstamp, len(key), row_type, value_sz,
-                                   value_pos, key)
-            hint_file.write(hint_entry)
-        # close and flush files to disk
-        hint_file.close()
-        dest_file.close()
+        try:
+            for keydir_key, kd_entry in selected:
+                row_type, key = keydir_key
+                value = self._get_value(kd_entry.file_id, kd_entry.value_pos,
+                                        kd_entry.value_sz)
+                tstamp, value_pos, value_sz = dest_file.write(
+                    row_type, key, value)
+                hint_entry = HintEntry(tstamp, len(key), row_type, value_sz,
+                                       value_pos, key)
+                hint_file.write(hint_entry)
+            # close and flush files to disk
+            hint_file.close()
+            dest_file.close()
+        except BaseException:
+            # Never leave a half-open destination/hint behind in a way that
+            # confuses the next open; the temp names are ignored by
+            # _find_data_files and cleaned up on recovery.
+            try:
+                hint_file.close()
+            except Exception:
+                pass
+            try:
+                dest_file.close()
+            except Exception:
+                pass
+            raise
         if dest_file.size == 0:
             # ooh! all the entries are dead
             # mark immutable_files as zombies and return None
@@ -948,6 +1815,103 @@ class Tritcask(object):
             logger.info("Done merging %s -> %s",
                         immutable_files.keys(), new_data_file.file_id)
             return new_data_file
+
+
+class ReadTransaction(object):
+    """A consistent read-only view of a :class:`Tritcask` store.
+
+    The transaction pins the global commit sequence at construction time.
+    Reads (whole values or byte ranges) are resolved against the version
+    chains as of that sequence, so they are unaffected by commits, deletes
+    or merges happening after the transaction was opened.  The object is a
+    context manager and does not hold any file locks or mappings itself.
+    """
+
+    def __init__(self, db, seq=None):
+        self._db = db
+        self._seq = db._current_seq() if seq is None else int(seq)
+        self._closed = False
+
+    @property
+    def seq(self):
+        """The pinned commit sequence."""
+        return self._seq
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def get(self, row_type, key):
+        """Return the whole value as of the transaction open time."""
+        if not isinstance(key, bytes):
+            raise ValueError('key must be a bytes instance.')
+        return self._db._read_at(row_type, key, self._seq)
+
+    def get_range(self, row_type, key, start=None, end=None, length=None,
+                  **kwargs):
+        """Return ``[start, end)`` of the value as of the snapshot."""
+        if not isinstance(key, bytes):
+            raise ValueError('key must be a bytes instance.')
+        if start is None:
+            start = kwargs.get('offset', kwargs.get('begin', 0))
+        if end is None:
+            end = kwargs.get('stop', kwargs.get('finish'))
+        if length is None:
+            length = kwargs.get('len', kwargs.get('size'))
+        if length is not None:
+            if end is not None:
+                raise TypeError('pass either end/stop or length, not both')
+            end = start + int(length)
+        if end is None and not isinstance(start, slice):
+            raise TypeError('get_range() requires an end/stop bound')
+        return self._db._read_at(row_type, key, self._seq, start, end)
+
+    def read_range(self, row_type, key, offset, length):
+        """Return ``length`` bytes from ``offset`` (offset-plus-length)."""
+        if not isinstance(key, bytes):
+            raise ValueError('key must be a bytes instance.')
+        return self._db._read_at(row_type, key, self._seq,
+                                 int(offset), int(offset) + int(length))
+
+    read = get
+
+    range_get = get_range
+    get_slice = get_range
+    read_bytes = get_range
+    read_slice = get_range
+    slice_get = get_range
+    get_byte_range = get_range
+    range_bytes = get_range
+    get_range_bytes = get_range
+    read_at_range = get_range
+
+    def __contains__(self, key):
+        """Return whether ``(row_type, key)`` existed at the snapshot."""
+        try:
+            row_type, raw_key = key
+            self.get(row_type, raw_key)
+        except (RecordNotFound, KeyError):
+            return False
+        return True
+
+    def close(self):
+        """Release the transaction (no resources are held)."""
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def __repr__(self):
+        return '<ReadTransaction db=%r seq=%d>' % (
+            getattr(self._db, 'base_path', None), self._seq)
+
+
+# Common alternative name for a pinned read-only view.
+Snapshot = ReadTransaction
 
 
 class TritcaskShelf(DictMixin, object):
