@@ -104,3 +104,43 @@ behavior continues to work alongside the new operations, and databases created
 by older versions (no `patches.wal`) open and operate normally; the WAL is
 created lazily by the first patch.
 
+### Durable trial branches
+
+A read-only transaction can spawn a named, durable trial branch whose baseline
+is exactly the transaction's point in time. Two (or more) candidate parameter
+sets can therefore be tried side by side without touching the main store:
+
+```
+txn = db.read_transaction()          # one baseline
+trial_a = txn.create_branch(b"trial-a")
+trial_b = db.create_branch(b"trial-b", snapshot=txn)  # same baseline
+# or: txn.create_branch(b"trial-b")
+
+trial_a.put(0, b"zone-gain", new_a)  # add / overwrite
+trial_b.delete(0, b"old-key")        # delete
+trial_b.savepoint(b"before-gain")    # named savepoint
+trial_b.put(0, b"zone-gain", alt)
+trial_b.rollback(b"before-gain")     # later savepoints become invalid
+```
+
+A branch sees only its own writes layered over the baseline; later main-store
+writes and other branches are invisible to it and never affected by it. Branch
+edits are persisted per operation (CRC-framed, fsynced log records plus a
+branch-local value file), so branches survive a reopen, can be listed
+(`db.list_branches()` / `db.branch(name)`), read and edited again. Unpublished
+branches remain readable after a merge and after the library is reopened: the
+data files their baseline references are hard-linked into the branch
+directory, which keeps the bytes alive at no extra allocated space.
+
+`branch.publish()` applies the branch's un-reverted changes to the main store
+in one atomic step. It is rejected as a whole (raising `PublishConflict`,
+leaving the branch intact) if any key the branch wrote was changed on the main
+store after the baseline -- even if it was later restored to the same value.
+Changes confined to other keys, or to other branches' keys, do not block a
+publish and are never overwritten. A published branch is closed to further
+edits, and re-publishing it raises `BranchClosed` instead of applying twice.
+Publication writes the new values into a fresh immutable data file which is
+fsynced and renamed into place, so a crash mid-publish leaves either the
+complete old state or the complete new state, never a half-applied set, and
+the branch remains retryable.
+
