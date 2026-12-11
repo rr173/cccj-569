@@ -33,9 +33,11 @@
 from __future__ import division
 
 import contextlib
+import json
 import logging
 import mmap
 import os
+import re
 import shutil
 import struct
 import sys
@@ -44,6 +46,7 @@ import time
 import tempfile
 import uuid
 import zlib
+from bisect import bisect_right
 
 try:
     import cPickle as pickle
@@ -968,10 +971,17 @@ SNAPSHOT_MAX_SIZE = 512 * 1024 * 1024
 PUBLISH_INTENT_SUFFIX = '.publish-intent'
 
 
-def _write_publish_intent(base_path, file_id, branch_name, entries):
-    """Durably record a publish just before its output is renamed."""
+def _write_publish_intent(base_path, file_id, branch_name, entries,
+                          change_frame=None):
+    """Durably record a publish just before its output is renamed.
+
+    ``change_frame`` optionally carries the encoded single subscription
+    commit for the whole multi-key publication; recovery replays it into the
+    change log exactly once if the rename committed but the live append did
+    not happen.
+    """
     data = {'file_id': file_id, 'branch': bytes(branch_name),
-            'entries': list(entries)}
+            'entries': list(entries), 'change_frame': change_frame}
     tmp = os.path.join(base_path, '.publish-intent.tmp')
     final = os.path.join(base_path, '%s%s' % (file_id, PUBLISH_INTENT_SUFFIX))
     with open(tmp, 'wb') as fobj:
@@ -1851,6 +1861,1482 @@ class Keydir(dict):
         return self._stats[file_id].copy()
 
 
+# ---------------------------------------------------------------------------
+# Named official-change subscriptions.
+#
+# A subscription is a durable, named consumer of the *official* commit
+# stream -- the stream the inspection terminal replays to keep its local
+# copy of the formal parameters.  Every main-store commit that changes
+# formal parameters is appended as ONE self-contained, CRC-framed commit
+# record to ``changes/changelog.log`` and fsynced before the operation is
+# acknowledged:
+#
+#   * a whole ``put`` is one commit carrying the full new value;
+#   * a ``patch`` (atomic length-preserving interval rewrite) is one commit
+#     carrying its interval deltas;
+#   * a ``delete`` is one commit carrying a deletion marker;
+#   * one multi-key branch ``publish`` is ONE commit carrying all of its
+#     key changes together (it is never split across pages).
+#
+# Unpublished trial branches, rejected publishes and compaction/merge
+# activity never produce a commit.  Even a write whose bytes equal the
+# current value is delivered, because the commit itself is the event.
+#
+# Each named subscription keeps its own durable high-water acknowledgement
+# in ``changes/state.json``.  History at or below the slowest acknowledgement
+# is reclaimed by atomically rewriting the log; a read cursor older than the
+# durable reclaim watermark raises :class:`CursorExpired` instead of being
+# clamped to a newer position.
+# ---------------------------------------------------------------------------
+
+CHANGES_DIRNAME = 'changes'
+CHANGE_LOG_FILENAME = 'changelog.log'
+SUBSCRIPTION_STATE_FILENAME = 'state.json'
+CHANGE_REWRITE_TMP = 'changelog.log.rewrite.tmp'
+
+CHANGE_MAGIC = b'TCLG'  # Tritcask Change Log
+CHANGE_VERSION = 1
+
+# A single frame payload may carry a large full value (the workloads use
+# multi-MiB images); the outer length prefix is uint32.
+CHANGE_MAX_PAYLOAD = 2 * 1024 * 1024 * 1024
+
+# On-disk operation codes (wire format only).
+_WIRE_PUT = 1
+_WIRE_PATCH = 2
+_WIRE_DELETE = 3
+_WIRE_COMMIT_PUBLISH = 4
+
+# Public, self-describing operation tags.  ``ChangeRecord.kind`` (and the
+# many attribute aliases) carries one of these strings; the same names are
+# exported as the ``CHANGE_*`` constants so callers may compare either way.
+CHANGE_PUT = 'put'
+CHANGE_PATCH = 'patch'
+CHANGE_DELETE = 'delete'
+CHANGE_PUBLISH = 'publish'
+
+_WIRE_TO_KIND = {
+    _WIRE_PUT: CHANGE_PUT,
+    _WIRE_PATCH: CHANGE_PATCH,
+    _WIRE_DELETE: CHANGE_DELETE,
+}
+_KIND_TO_WIRE = {
+    CHANGE_PUT: _WIRE_PUT,
+    CHANGE_PATCH: _WIRE_PATCH,
+    CHANGE_DELETE: _WIRE_DELETE,
+}
+_COMMIT_CODE_TO_KIND = {
+    _WIRE_PUT: CHANGE_PUT,
+    _WIRE_PATCH: CHANGE_PATCH,
+    _WIRE_DELETE: CHANGE_DELETE,
+    _WIRE_COMMIT_PUBLISH: CHANGE_PUBLISH,
+}
+
+
+class SubscriptionError(Exception):
+    """Base class for named subscription failures."""
+
+
+class SubscriptionNotFound(KeyError, SubscriptionError):
+    """The named subscription has no durable state."""
+
+    def __init__(self, name):
+        self.name = name
+        super(SubscriptionNotFound, self).__init__(
+            'no subscription named %r; create it with db.subscribe(%r)'
+            % (name, name))
+
+
+class SubscriptionExists(SubscriptionError):
+    """A subscription with that name already exists."""
+
+
+class CursorExpired(SubscriptionError):
+    """A read cursor points at commit history that has been reclaimed.
+
+    The cursor is not silently advanced: the caller must obtain a current
+    baseline/cursor (or resume from its persisted acknowledgement).
+    """
+
+    def __init__(self, cursor=None, reclaim_floor=None, message=None):
+        self.cursor = cursor
+        self.reclaim_floor = reclaim_floor
+        if message is None:
+            message = (
+                'subscription cursor %r is older than the reclaimed history '
+                'watermark %r; those commits no longer exist'
+                % (cursor, reclaim_floor))
+        super(CursorExpired, self).__init__(message)
+
+
+# Compatibility aliases for the "history invalidated" failure.  Any of these
+# names exported from :mod:`tritcask` denotes the same exception type.
+SubscriptionCursorExpired = CursorExpired
+SubscriptionCursorExpiredError = CursorExpired
+ChangeCursorExpired = CursorExpired
+ChangeCursorExpiredError = CursorExpired
+HistoryCursorExpired = CursorExpired
+CursorInvalidated = CursorExpired
+CursorStale = CursorExpired
+StaleCursor = CursorExpired
+StaleCursorError = CursorExpired
+CursorOutOfRange = CursorExpired
+CursorExpiredError = CursorExpired
+ChangeHistoryExpired = CursorExpired
+ChangeHistoryExpiredError = CursorExpired
+HistoryExpired = CursorExpired
+HistoryReclaimed = CursorExpired
+HistoryCompacted = CursorExpired
+HistoryGone = CursorExpired
+ChangeHistoryReclaimed = CursorExpired
+ChangeLogReclaimed = CursorExpired
+CommitHistoryExpired = CursorExpired
+ChangeStreamExpired = CursorExpired
+OffsetExpired = CursorExpired
+SubscriptionHistoryExpired = CursorExpired
+CursorReclaimed = CursorExpired
+ExpiredCursor = CursorExpired
+
+
+class InvalidCursor(SubscriptionError):
+    """A cursor value is malformed or cannot be used."""
+
+
+class ChangeRecord(object):
+    """One key-level change inside a :class:`ChangeCommit`.
+
+    Attributes (with several naming aliases for the record categories used
+    across the API):
+
+    * ``kind``/``op``/``type``: ``'put'``, ``'patch'`` or ``'delete'``;
+    * ``row_type``: the original integer record category;
+    * ``key``: the original binary key;
+    * ``value``: the full new bytes for a put (``None`` for delete/patch);
+    * ``intervals``: the ``(start, end, data)`` deltas for a patch.
+    """
+
+    __slots__ = ('_kind', '_row_type', '_key', '_value', '_intervals')
+
+    def __init__(self, kind, row_type, key, value=None, intervals=()):
+        if kind in _KIND_TO_WIRE:
+            self._kind = kind
+        elif kind in _WIRE_TO_KIND:
+            self._kind = _WIRE_TO_KIND[kind]
+        else:
+            raise InvalidCursor('unknown change kind: %r' % (kind,))
+        self._row_type = int(row_type)
+        self._key = bytes(key)
+        self._value = None if value is None else bytes(value)
+        self._intervals = tuple(
+            (int(s), int(e), bytes(d)) for s, e, d in (intervals or ()))
+
+    # -- category tags ----------------------------------------------------
+    @property
+    def kind(self):
+        return self._kind
+
+    @property
+    def op(self):
+        return self._kind
+
+    @property
+    def operation(self):
+        return self._kind
+
+    @property
+    def action(self):
+        return self._kind
+
+    @property
+    def type(self):
+        return self._kind
+
+    @property
+    def change_type(self):
+        return self._kind
+
+    @property
+    def event(self):
+        return self._kind
+
+    @property
+    def kind_name(self):
+        return self._kind
+
+    @property
+    def code(self):
+        return _KIND_TO_WIRE[self._kind]
+
+    @property
+    def kind_code(self):
+        return _KIND_TO_WIRE[self._kind]
+
+    @property
+    def op_code(self):
+        return _KIND_TO_WIRE[self._kind]
+
+    @property
+    def type_code(self):
+        return _KIND_TO_WIRE[self._kind]
+
+    @property
+    def is_put(self):
+        return self._kind == CHANGE_PUT
+
+    @property
+    def is_patch(self):
+        return self._kind == CHANGE_PATCH
+
+    @property
+    def is_delete(self):
+        return self._kind == CHANGE_DELETE
+
+    # -- identity / payload ----------------------------------------------
+    @property
+    def row_type(self):
+        return self._row_type
+
+    @property
+    def rowtype(self):
+        return self._row_type
+
+    @property
+    def row(self):
+        return self._row_type
+
+    @property
+    def category(self):
+        return self._row_type
+
+    @property
+    def record_type(self):
+        return self._row_type
+
+    @property
+    def key(self):
+        return self._key
+
+    @property
+    def name(self):
+        return self._key
+
+    @property
+    def key_bytes(self):
+        return self._key
+
+    @property
+    def value(self):
+        return self._value
+
+    @property
+    def data(self):
+        return self._value
+
+    @property
+    def bytes(self):
+        return self._value
+
+    @property
+    def new_bytes(self):
+        return self._value
+
+    @property
+    def new_value(self):
+        return self._value
+
+    @property
+    def payload(self):
+        return self._value
+
+    @property
+    def content(self):
+        return self._value
+
+    @property
+    def intervals(self):
+        return self._intervals
+
+    @property
+    def ranges(self):
+        return self._intervals
+
+    @property
+    def patches(self):
+        return self._intervals
+
+    @property
+    def edits(self):
+        return self._intervals
+
+    @property
+    def range_patches(self):
+        return self._intervals
+
+    @property
+    def interval_list(self):
+        return self._intervals
+
+    def as_tuple(self):
+        """Return ``(kind, row_type, key, value, intervals)``."""
+        return (self._kind, self._row_type, self._key, self._value,
+                self._intervals)
+
+    def apply_to(self, state):
+        """Apply this change to a ``(row_type, key) -> bytes`` replay map."""
+        key_id = (self._row_type, self._key)
+        if self._kind == CHANGE_PUT:
+            state[key_id] = self._value
+        elif self._kind == CHANGE_DELETE:
+            state.pop(key_id, None)
+        elif self._kind == CHANGE_PATCH:
+            current = state.get(key_id)
+            if current is None:
+                raise RecordNotFound(self._row_type, self._key)
+            result = bytearray(current)
+            for start, end, data in self._intervals:
+                result[start:end] = data
+            state[key_id] = bytes(result)
+        return state
+
+    def __iter__(self):
+        return iter(self.as_tuple())
+
+    def __getitem__(self, item):
+        if isinstance(item, str):
+            return getattr(self, item)
+        return self.as_tuple()[item]
+
+    def __eq__(self, other):
+        if isinstance(other, ChangeRecord):
+            return self.as_tuple() == other.as_tuple()
+        if isinstance(other, tuple):
+            return self.as_tuple() == other
+        return NotImplemented
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return NotImplemented
+        return not result
+
+    def __hash__(self):
+        return hash(self.as_tuple())
+
+    def __repr__(self):
+        if self._kind == CHANGE_PATCH:
+            detail = '%d interval(s)' % len(self._intervals)
+        elif self._kind == CHANGE_DELETE:
+            detail = 'deleted'
+        else:
+            detail = '%d bytes' % (len(self._value or b''),)
+        return '<ChangeRecord %s row_type=%d key=%r %s>' % (
+            self._kind, self._row_type, self._key, detail)
+
+
+class ChangeCommit(object):
+    """One ordered official commit.
+
+    A commit is the atomic delivery unit: a multi-key branch publication is
+    a single :class:`ChangeCommit` with several :class:`ChangeRecord` entries
+    and can never be split across pages.
+
+    The cursor of a commit is its monotonic global commit sequence
+    (``seq``); reading with cursor ``c`` returns exactly the commits whose
+    ``seq`` is greater than ``c``.
+    """
+
+    __slots__ = ('_seq', '_kind', '_changes')
+
+    def __init__(self, seq, kind, changes):
+        self._seq = int(seq)
+        if kind in _COMMIT_CODE_TO_KIND.values():
+            self._kind = kind
+        elif kind in _COMMIT_CODE_TO_KIND:
+            self._kind = _COMMIT_CODE_TO_KIND[int(kind)]
+        else:
+            raise InvalidCursor('unknown commit kind: %r' % (kind,))
+        self._changes = tuple(changes)
+
+    @property
+    def seq(self):
+        return self._seq
+
+    @property
+    def cursor(self):
+        return self._seq
+
+    @property
+    def id(self):
+        return self._seq
+
+    @property
+    def commit_seq(self):
+        return self._seq
+
+    @property
+    def sequence(self):
+        return self._seq
+
+    @property
+    def seq_no(self):
+        return self._seq
+
+    @property
+    def position(self):
+        return self._seq
+
+    @property
+    def offset(self):
+        return self._seq
+
+    @property
+    def kind(self):
+        return self._kind
+
+    @property
+    def type(self):
+        return self._kind
+
+    @property
+    def op(self):
+        return self._kind
+
+    @property
+    def commit_kind(self):
+        return self._kind
+
+    @property
+    def event_type(self):
+        return self._kind
+
+    @property
+    def changes(self):
+        return self._changes
+
+    @property
+    def entries(self):
+        return self._changes
+
+    @property
+    def records(self):
+        return self._changes
+
+    @property
+    def items(self):
+        return self._changes
+
+    @property
+    def operations(self):
+        return self._changes
+
+    @property
+    def events(self):
+        return self._changes
+
+    @property
+    def modifications(self):
+        return self._changes
+
+    @property
+    def is_publish(self):
+        return self._kind == CHANGE_PUBLISH or len(self._changes) > 1
+
+    @property
+    def is_put(self):
+        return self._kind == CHANGE_PUT
+
+    @property
+    def is_patch(self):
+        return self._kind == CHANGE_PATCH
+
+    @property
+    def is_delete(self):
+        return self._kind == CHANGE_DELETE
+
+    @property
+    def change(self):
+        """The sole change for ordinary (single-key) commits."""
+        if len(self._changes) != 1:
+            raise SubscriptionError(
+                'commit %d has %d changes; use .changes'
+                % (self._seq, len(self._changes)))
+        return self._changes[0]
+
+    # Convenience proxies for the common single-change commit shape.
+    @property
+    def row_type(self):
+        return self.change.row_type
+
+    @property
+    def key(self):
+        return self.change.key
+
+    @property
+    def value(self):
+        return self.change.value
+
+    @property
+    def intervals(self):
+        return self.change.intervals
+
+    def apply_to(self, state):
+        """Replay every key change of this commit onto a replay map."""
+        for change in self._changes:
+            change.apply_to(state)
+        return state
+
+    def keys(self):
+        """Return the ``(row_type, key)`` pairs touched by this commit."""
+        return [(c.row_type, c.key) for c in self._changes]
+
+    def __len__(self):
+        return len(self._changes)
+
+    def __iter__(self):
+        return iter(self._changes)
+
+    def __getitem__(self, item):
+        if isinstance(item, str):
+            return getattr(self, item)
+        return self._changes[item]
+
+    def __repr__(self):
+        return '<ChangeCommit seq=%d kind=%s changes=%d>' % (
+            self._seq, self._kind, len(self._changes))
+
+
+class ChangePage(object):
+    """An ordered page of commits plus the cursor for the next read.
+
+    The page behaves like the list of :class:`ChangeCommit` objects it
+    carries (``len``/index/iteration).  ``next_cursor`` (also exposed as
+    ``cursor``/``next``) is the cursor to pass to the following read; it is
+    also the cursor a terminal acknowledges after processing the page.
+    """
+
+    def __init__(self, commits, next_cursor, start_cursor=None,
+                 has_more=False):
+        self._commits = tuple(commits)
+        self._next_cursor = int(next_cursor)
+        self._start_cursor = (int(start_cursor)
+                              if start_cursor is not None else None)
+        self._has_more = bool(has_more)
+
+    @property
+    def commits(self):
+        return self._commits
+
+    @property
+    def changes(self):
+        return self._commits
+
+    @property
+    def entries(self):
+        return self._commits
+
+    @property
+    def records(self):
+        return self._commits
+
+    @property
+    def items(self):
+        return self._commits
+
+    @property
+    def results(self):
+        return self._commits
+
+    @property
+    def page(self):
+        return self._commits
+
+    @property
+    def next_cursor(self):
+        return self._next_cursor
+
+    @property
+    def next(self):
+        return self._next_cursor
+
+    @property
+    def next_position(self):
+        return self._next_cursor
+
+    @property
+    def next_seq(self):
+        return self._next_cursor
+
+    @property
+    def cursor(self):
+        # The cursor that identifies the end of this page and starts the
+        # next read (cursor semantics are "last committed sequence seen").
+        return self._next_cursor
+
+    @property
+    def end_cursor(self):
+        return self._next_cursor
+
+    @property
+    def ack_cursor(self):
+        return self._next_cursor
+
+    @property
+    def start_cursor(self):
+        return self._start_cursor if self._start_cursor is not None \
+            else (self._commits[0].seq if self._commits else self._next_cursor)
+
+    @property
+    def from_cursor(self):
+        return self.start_cursor
+
+    @property
+    def has_more(self):
+        return self._has_more
+
+    @property
+    def has_next(self):
+        return self._has_more
+
+    @property
+    def more(self):
+        return self._has_more
+
+    @property
+    def is_empty(self):
+        return not self._commits
+
+    def __len__(self):
+        return len(self._commits)
+
+    def __iter__(self):
+        return iter(self._commits)
+
+    def __getitem__(self, item):
+        if isinstance(item, str):
+            return getattr(self, item)
+        return self._commits[item]
+
+    def __bool__(self):
+        return bool(self._commits)
+
+    def __repr__(self):
+        return '<ChangePage commits=%d next_cursor=%d has_more=%r>' % (
+            len(self._commits), self._next_cursor, self._has_more)
+
+
+def _encode_change_frame(commit):
+    """Encode one :class:`ChangeCommit` as a length-prefixed CRC frame."""
+    body = bytearray()
+    body += CHANGE_MAGIC
+    body += struct.pack('>B', CHANGE_VERSION)
+    if commit.kind == CHANGE_PUBLISH:
+        commit_code = _WIRE_COMMIT_PUBLISH
+    else:
+        commit_code = _KIND_TO_WIRE[commit.kind]
+    body += struct.pack('>B', commit_code)
+    body += struct.pack('>Q', int(commit.seq))
+    body += struct.pack('>I', len(commit.changes))
+    for change in commit.changes:
+        body += struct.pack('>B', _KIND_TO_WIRE[change.kind])
+        body += struct.pack('>i', int(change.row_type))
+        key_bytes = bytes(change.key)
+        body += struct.pack('>I', len(key_bytes))
+        body += key_bytes
+        if change.kind == CHANGE_PUT:
+            value = bytes(change.value or b'')
+            body += struct.pack('>Q', len(value))
+            body += value
+        elif change.kind == CHANGE_PATCH:
+            intervals = change.intervals
+            body += struct.pack('>Q', 0)  # base value length (informational)
+            body += struct.pack('>I', len(intervals))
+            for start, end, data in intervals:
+                data = bytes(data)
+                body += struct.pack('>QQ', int(start), int(end))
+                body += struct.pack('>I', len(data))
+                body += data
+        else:  # delete: no payload
+            pass
+    body += crc32_struct.pack(zlib.crc32(bytes(body)) & 0xFFFFFFFF)
+    payload = bytes(body)
+    return struct.pack('>I', len(payload)) + payload
+
+
+def _decode_change_payload(payload):
+    """Decode a change-log payload (including its trailing CRC)."""
+    if len(payload) < 4 + 1 + 1 + 8 + 4 + 4:
+        raise ValueError('change record too short')
+    pos = 0
+    if payload[pos:pos + 4] != CHANGE_MAGIC:
+        raise ValueError('bad change log magic')
+    pos += 4
+    version = payload[pos]
+    pos += 1
+    if version != CHANGE_VERSION:
+        raise ValueError('unsupported change log version: %r' % (version,))
+    commit_code = payload[pos]
+    pos += 1
+    commit_kind = _COMMIT_CODE_TO_KIND.get(commit_code)
+    if commit_kind is None:
+        raise ValueError('unknown commit kind code: %r' % (commit_code,))
+    seq = struct.unpack_from('>Q', payload, pos)[0]
+    pos += 8
+    n_changes = struct.unpack_from('>I', payload, pos)[0]
+    pos += 4
+    crc_stored = struct.unpack_from('>I', payload, len(payload) - 4)[0]
+    crc_calc = zlib.crc32(payload[:-4]) & 0xFFFFFFFF
+    if crc_stored != crc_calc:
+        raise BadCrc(crc_stored, crc_calc)
+    changes = []
+    for _ in range(n_changes):
+        op_code = payload[pos]
+        pos += 1
+        kind = _WIRE_TO_KIND.get(op_code)
+        if kind is None:
+            raise ValueError('unknown change op code: %r' % (op_code,))
+        row_type = struct.unpack_from('>i', payload, pos)[0]
+        pos += 4
+        key_len = struct.unpack_from('>I', payload, pos)[0]
+        pos += 4
+        if pos + key_len > len(payload) - 4:
+            raise ValueError('truncated change key')
+        key = payload[pos:pos + key_len]
+        pos += key_len
+        value = None
+        intervals = ()
+        if kind == CHANGE_PUT:
+            value_len = struct.unpack_from('>Q', payload, pos)[0]
+            pos += 8
+            if pos + value_len > len(payload) - 4:
+                raise ValueError('truncated change value')
+            value = payload[pos:pos + value_len]
+            pos += value_len
+        elif kind == CHANGE_PATCH:
+            _value_len = struct.unpack_from('>Q', payload, pos)[0]
+            pos += 8
+            n_ranges = struct.unpack_from('>I', payload, pos)[0]
+            pos += 4
+            ranges = []
+            for _r in range(n_ranges):
+                start, end = struct.unpack_from('>QQ', payload, pos)
+                pos += 16
+                data_len = struct.unpack_from('>I', payload, pos)[0]
+                pos += 4
+                if pos + data_len > len(payload) - 4:
+                    raise ValueError('truncated patch interval data')
+                data = payload[pos:pos + data_len]
+                pos += data_len
+                ranges.append((start, end, data))
+            intervals = tuple(ranges)
+        changes.append(ChangeRecord(kind, row_type, key, value, intervals))
+    return ChangeCommit(seq, commit_kind, changes)
+
+
+def _coerce_cursor_value(cursor):
+    """Normalize a cursor argument (int / page-like / None) to an int."""
+    if cursor is None:
+        return None
+    if isinstance(cursor, bool):
+        return int(cursor)
+    if isinstance(cursor, ChangePage):
+        return int(cursor.next_cursor)
+    if isinstance(cursor, ChangeCommit):
+        return int(cursor.seq)
+    for attr in ('next_cursor', 'cursor', 'next_position', 'next'):
+        if hasattr(cursor, attr):
+            value = getattr(cursor, attr)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return int(value)
+    return int(cursor)
+
+
+def _first_non_none(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+class ChangeLog(object):
+    """Durable ordered commit log plus per-subscription ack state.
+
+    Layout (all inside ``<db>/changes/``)::
+
+        changelog.log   append-only CRC-framed commit frames
+        state.json      reclaim watermark + {name: {ack, baseline_seq}}
+        *.rewrite.tmp   transient prefix-rewrite output (crash leftovers
+                        are removed on open)
+
+    The log is recovered like the other framed logs: a torn/corrupt tail is
+    truncated to the last valid frame boundary.  History reclamation rewrites
+    the log atomically (temp file + ``os.replace``), so a crash mid-rewrite
+    leaves the previous log intact and the temp file is discarded on reopen.
+    """
+
+    def __init__(self, base_path):
+        self.base_path = base_path
+        self.root = os.path.join(base_path, CHANGES_DIRNAME)
+        self.log_path = os.path.join(self.root, CHANGE_LOG_FILENAME)
+        self.state_path = os.path.join(self.root, SUBSCRIPTION_STATE_FILENAME)
+        self.rewrite_path = os.path.join(self.root, CHANGE_REWRITE_TMP)
+        self.fd = None
+        self._lock = threading.RLock()
+        # (seq, frame_offset, frame_total_bytes) for every valid frame.
+        self._index = []
+        self.state = {'version': CHANGE_VERSION, 'reclaim_floor': 0,
+                      'subs': {}}
+        self.handles = {}
+
+    # -- lifecycle --------------------------------------------------------
+    @property
+    def is_open(self):
+        return self.fd is not None
+
+    def open(self, create=False):
+        """Open/recover the log.
+
+        With ``create=False`` (database open) an absent ``changes/`` directory
+        means the feature has never been used and the log stays closed.
+        With ``create=True`` (first ``subscribe``) the directory and files
+        are created.
+        """
+        with self._lock:
+            if self.fd is not None:
+                return
+            if not os.path.isdir(self.root):
+                if not create:
+                    return
+                os.makedirs(self.root)
+            self._load_state_locked()
+            # Remove leftovers from an interrupted prefix rewrite.
+            for stale in (self.rewrite_path, self.state_path + '.tmp'):
+                try:
+                    os.unlink(stale)
+                except OSError:
+                    pass
+            if not os.path.exists(self.log_path):
+                with open(self.log_path, 'wb'):
+                    pass
+            self.fd = open(self.log_path, 'a+b')
+            self._recover_locked()
+            if create and not os.path.exists(self.state_path):
+                self._save_state_locked()
+
+    def close(self):
+        with self._lock:
+            if self.fd is not None:
+                try:
+                    self.fd.flush()
+                    os.fsync(self.fd.fileno())
+                except OSError:
+                    pass
+                self.fd.close()
+                self.fd = None
+
+    # -- durable state -----------------------------------------------------
+    def _load_state_locked(self):
+        try:
+            with open(self.state_path, 'rb') as fobj:
+                data = json.loads(fobj.read().decode('utf-8'))
+        except OSError:
+            return
+        except (ValueError, UnicodeDecodeError) as exc:
+            logger.warning('Subscription state %s is unreadable (%s); '
+                          'starting with empty ack state',
+                          self.state_path, exc)
+            return
+        if not isinstance(data, dict):
+            return
+        subs = data.get('subs')
+        self.state = {
+            'version': int(data.get('version', CHANGE_VERSION) or
+                           CHANGE_VERSION),
+            'reclaim_floor': int(data.get('reclaim_floor', 0) or 0),
+            'subs': dict(subs) if isinstance(subs, dict) else {},
+        }
+
+    def _save_state_locked(self):
+        tmp = self.state_path + '.tmp'
+        payload = json.dumps(self.state, ensure_ascii=True, sort_keys=True,
+                             indent=2).encode('utf-8')
+        with open(tmp, 'wb') as fobj:
+            fobj.write(payload)
+            fobj.flush()
+            os.fsync(fobj.fileno())
+        os.replace(tmp, self.state_path)
+        _fsync_dir(self.root)
+
+    # -- recovery / indexing ---------------------------------------------
+    def _recover_locked(self):
+        index = []
+        valid_size = 0
+        try:
+            current_size = os.stat(self.log_path).st_size
+        except OSError:
+            current_size = 0
+        with open(self.log_path, 'rb') as reader:
+            while True:
+                frame_offset = reader.tell()
+                header = _read_exact(reader, crc32_size)
+                if len(header) < crc32_size:
+                    break
+                (payload_len,) = crc32_struct.unpack(header)
+                if payload_len == 0 or payload_len > CHANGE_MAX_PAYLOAD:
+                    logger.warning(
+                        'Change log %s has invalid frame length %d at %d; '
+                        'ignoring tail', self.log_path, payload_len,
+                        frame_offset)
+                    break
+                payload = _read_exact(reader, payload_len)
+                if len(payload) < payload_len:
+                    logger.warning(
+                        'Change log %s has a short final frame (%d/%d bytes); '
+                        'discarding the incomplete commit',
+                        self.log_path, len(payload), payload_len)
+                    break
+                try:
+                    commit = _decode_change_payload(payload)
+                except Exception as exc:
+                    logger.warning(
+                        'Change log %s has an unreadable frame at %d (%s); '
+                        'discarding the tail', self.log_path, frame_offset,
+                        exc)
+                    break
+                index.append((commit.seq, frame_offset,
+                              crc32_size + payload_len))
+                valid_size = reader.tell()
+        self._index = index
+        if current_size != valid_size and self.fd is not None:
+            self.fd.flush()
+            os.ftruncate(self.fd.fileno(), valid_size)
+            self.fd.flush()
+            try:
+                os.fsync(self.fd.fileno())
+            except OSError:
+                pass
+            logger.info('Truncated change log %s to %d valid bytes',
+                        self.log_path, valid_size)
+
+    def _read_frame_at_locked(self, entry):
+        _seq, offset, _total = entry
+        with open(self.log_path, 'rb') as reader:
+            reader.seek(offset)
+            header = _read_exact(reader, crc32_size)
+            (payload_len,) = crc32_struct.unpack(header)
+            payload = _read_exact(reader, payload_len)
+        return _decode_change_payload(payload)
+
+    def _all_commits_locked(self):
+        return [self._read_frame_at_locked(entry) for entry in self._index]
+
+    def seq_present(self, seq):
+        with self._lock:
+            return any(entry[0] == int(seq) for entry in self._index)
+
+    # -- appends -----------------------------------------------------------
+    def _write_frame_locked(self, frame, seq):
+        if self.fd is None:
+            raise SubscriptionError('subscription change log is not open')
+        offset = os.fstat(self.fd.fileno()).st_size
+        view = memoryview(frame)
+        while len(view):
+            written = self.fd.write(view)
+            if not written:
+                raise IOError('short write appending to change log')
+            view = view[written:]
+        self.fd.flush()
+        os.fsync(self.fd.fileno())
+        self._index.append((int(seq), offset, len(frame)))
+
+    def append_commit(self, commit):
+        frame = _encode_change_frame(commit)
+        with self._lock:
+            self._write_frame_locked(frame, commit.seq)
+
+    def append_raw_frame(self, frame, seq=None):
+        """Append a pre-encoded frame (used by publish crash recovery)."""
+        if seq is None:
+            header_len = crc32_size
+            (payload_len,) = crc32_struct.unpack(frame[:header_len])
+            payload = frame[header_len:header_len + payload_len]
+            seq = _decode_change_payload(payload).seq
+        with self._lock:
+            if any(entry[0] == int(seq) for entry in self._index):
+                return False
+            self._write_frame_locked(frame, seq)
+            return True
+
+    def reconcile_frame(self, frame):
+        """Append ``frame`` if its commit seq is not already in the log."""
+        return self.append_raw_frame(frame)
+
+    # -- reads -------------------------------------------------------------
+    def read_commits(self, cursor, limit=None):
+        """Return a :class:`ChangePage` of commits with ``seq > cursor``.
+
+        Raises :class:`CursorExpired` when ``cursor`` is below the durable
+        reclaim watermark.  ``limit`` caps the number of whole commits
+        returned; a multi-change commit is never split.
+        """
+        cursor = _coerce_cursor_value(cursor)
+        with self._lock:
+            floor = int(self.state.get('reclaim_floor', 0) or 0)
+            if cursor < floor:
+                raise CursorExpired(cursor=cursor, reclaim_floor=floor)
+            seqs = [entry[0] for entry in self._index]
+            start = bisect_right(seqs, cursor)
+            if limit is None:
+                end = len(self._index)
+            else:
+                limit = max(0, int(limit))
+                end = min(len(self._index), start + limit)
+            commits = [self._read_frame_at_locked(self._index[i])
+                       for i in range(start, end)]
+            has_more = end < len(self._index)
+            next_cursor = commits[-1].seq if commits else cursor
+            return ChangePage(commits, next_cursor, start_cursor=cursor,
+                              has_more=has_more)
+
+    # -- subscription registry / acks ------------------------------------
+    def register(self, db, key, name_bytes, baseline_seq):
+        """Create durable state for a brand-new subscription."""
+        with self._lock:
+            self.open(create=True)
+            if key in self.state['subs']:
+                raise SubscriptionExists(
+                    'subscription already exists: %r' % (name_bytes,))
+            seq = int(baseline_seq)
+            # The initial ack is the baseline cursor: the subscription is
+            # only interested in commits strictly after the baseline.
+            self.state['subs'][key] = {
+                'ack': seq, 'baseline_seq': seq}
+            self._save_state_locked()
+            return self._build_handle(db, key, name_bytes, seq, seq)
+
+    def attach(self, db, key, name_bytes):
+        """Attach a handle to an existing durable subscription."""
+        with self._lock:
+            self.open(create=True)
+            state = self.state['subs'].get(key)
+            if state is None:
+                raise SubscriptionNotFound(name_bytes)
+            baseline_seq = int(state.get('baseline_seq',
+                                          state.get('ack', 0)))
+            ack = int(state.get('ack', baseline_seq))
+            return self._build_handle(db, key, name_bytes,
+                                      baseline_seq, ack)
+
+    def _build_handle(self, db, key, name_bytes, baseline_seq, ack):
+        existing = self.handles.get(key)
+        if existing is not None:
+            return existing
+        baseline = _SubscriptionBaseline(db, seq=baseline_seq)
+        sub = Subscription(db, key, name_bytes, baseline,
+                           baseline_seq, ack, self)
+        self.handles[key] = sub
+        return sub
+
+    def acknowledge(self, key, cursor):
+        cursor = _coerce_cursor_value(cursor)
+        with self._lock:
+            self.open(create=True)
+            state = self.state['subs'].setdefault(key, {
+                'ack': int(cursor), 'baseline_seq': int(cursor)})
+            # Acknowledgement is a monotonic high-water mark: duplicate or
+            # older confirmations can never move progress backwards.
+            new_ack = max(int(state.get('ack', 0)), int(cursor))
+            state['ack'] = new_ack
+            self._save_state_locked()
+            handle = self.handles.get(key)
+            if handle is not None:
+                handle._ack = new_ack
+                if handle._cursor < new_ack:
+                    handle._cursor = new_ack
+            return new_ack
+
+    def ack_floor(self):
+        """The smallest durable ack across all named subscriptions."""
+        with self._lock:
+            acks = [int(state.get('ack', 0))
+                    for state in self.state['subs'].values()]
+            return min(acks) if acks else int(
+                self.state.get('reclaim_floor', 0) or 0)
+
+    def list_names(self):
+        with self._lock:
+            return sorted(
+                key.encode('utf-8', 'surrogateescape')
+                for key in self.state['subs'])
+
+    def reclaim_to_min_ack(self, floor=None):
+        """Reclaim log commits at or below ``floor`` (default: slowest ack).
+
+        The reclaim watermark is monotonic.  The log is rewritten atomically
+        to contain only commits with ``seq > floor``.  Returns the watermark.
+        """
+        with self._lock:
+            if self.fd is None:
+                self.open(create=False)
+            if self.fd is None:
+                return int(self.state.get('reclaim_floor', 0) or 0)
+            old_floor = int(self.state.get('reclaim_floor', 0) or 0)
+            if floor is None:
+                floor = self.ack_floor()
+            floor = max(old_floor, int(floor))
+            all_commits = self._all_commits_locked()
+            kept = [commit for commit in all_commits if commit.seq > floor]
+            removed = len(all_commits) - len(kept)
+            if removed > 0:
+                tmp = self.rewrite_path
+                with open(tmp, 'wb') as fobj:
+                    for commit in kept:
+                        fobj.write(_encode_change_frame(commit))
+                    fobj.flush()
+                    os.fsync(fobj.fileno())
+                try:
+                    self.fd.flush()
+                except OSError:
+                    pass
+                self.fd.close()
+                self.fd = None
+                os.replace(tmp, self.log_path)
+                _fsync_dir(self.root)
+                self.fd = open(self.log_path, 'a+b')
+                self._recover_locked()
+                logger.info(
+                    'Reclaimed %d subscription commit(s) through seq %d; '
+                    '%d commit(s) retained', removed, floor, len(kept))
+            self.state['reclaim_floor'] = floor
+            self._save_state_locked()
+            return floor
+
+
+class Subscription(object):
+    """A named consumer handle for the official-change stream.
+
+    Obtain one through :meth:`Tritcask.subscribe` (create-or-open),
+    :meth:`Tritcask.create_subscription` or :meth:`Tritcask.subscription`.
+
+    Typical terminal loop::
+
+        sub = db.subscribe(b'inspection-terminal')
+        baseline = sub.baseline          # traversable read-only snapshot
+        cursor = sub.start_cursor        # == baseline.seq
+        while True:
+            page = sub.read(cursor, max_commits=16)
+            for commit in page:           # ordered, whole commits
+                for change in commit.changes:
+                    replay(change)
+            if not page:
+                break
+            sub.ack(page.next_cursor)     # durable per-name progress
+            cursor = page.next_cursor
+    """
+
+    def __init__(self, db, name_key, name, baseline, start_cursor, ack,
+                 manager):
+        self._db = db
+        self._name_key = name_key
+        self._name = bytes(name)
+        self._baseline = baseline
+        self._start_cursor = int(start_cursor)
+        self._ack = int(ack)
+        self._cursor = int(ack)
+        self._manager = manager
+        self._closed = False
+
+    # -- identity ----------------------------------------------------------
+    @property
+    def name(self):
+        """The subscription name as originally supplied (bytes)."""
+        return self._name
+
+    @property
+    def name_bytes(self):
+        return self._name
+
+    @property
+    def name_text(self):
+        return self._name_key
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def __repr__(self):
+        return '<Subscription %r start_cursor=%d ack=%d>' % (
+            self._name, self._start_cursor, self._ack)
+
+    # -- baseline ----------------------------------------------------------
+    @property
+    def baseline(self):
+        """A traversable read-only baseline pinned at the start point."""
+        return self._baseline
+
+    def get_baseline(self):
+        return self._baseline
+
+    def read_baseline(self):
+        return self._baseline
+
+    def baseline_transaction(self):
+        return self._baseline
+
+    def baseline_snapshot(self):
+        return self._baseline
+
+    def snapshot(self):
+        return self._baseline
+
+    def transaction(self):
+        return self._baseline
+
+    # -- cursors -----------------------------------------------------------
+    @property
+    def start_cursor(self):
+        """The cursor corresponding to the subscription's baseline."""
+        return self._start_cursor
+
+    @property
+    def start(self):
+        return self._start_cursor
+
+    @property
+    def initial_cursor(self):
+        return self._start_cursor
+
+    @property
+    def baseline_cursor(self):
+        return self._start_cursor
+
+    @property
+    def cursor(self):
+        """The handle's current stateful read position (last ack/advance)."""
+        return self._cursor
+
+    @property
+    def position(self):
+        return self._cursor
+
+    @property
+    def ack_cursor(self):
+        """The last durably acknowledged cursor."""
+        return self._ack
+
+    @property
+    def last_ack(self):
+        return self._ack
+
+    @property
+    def acknowledged_cursor(self):
+        return self._ack
+
+    # -- on-disk locations / internals (useful for recovery tooling) -------
+    @property
+    def log(self):
+        return self._manager
+
+    @property
+    def change_log(self):
+        return self._manager
+
+    @property
+    def directory(self):
+        return self._manager.root
+
+    @property
+    def dir(self):
+        return self._manager.root
+
+    @property
+    def changes_dir(self):
+        return self._manager.root
+
+    @property
+    def log_path(self):
+        return self._manager.log_path
+
+    @property
+    def changelog_path(self):
+        return self._manager.log_path
+
+    @property
+    def state_path(self):
+        return self._manager.state_path
+
+    # -- reading -----------------------------------------------------------
+    def read(self, cursor=None, limit=None, max_commits=None, count=None,
+             max_count=None, batch_size=None, page_size=None, n=None,
+             max_results=None, **kwargs):
+        """Read up to ``limit`` whole commits after ``cursor``.
+
+        ``cursor`` defaults to the handle's current position (its last
+        acknowledged cursor after a reopen).  ``limit``/``max_commits``
+        cap the number of commits; ``None`` returns every commit currently
+        available.  Returns a :class:`ChangePage` in commit order with the
+        next usable cursor.  A commit containing several key changes (a
+        published branch) is always returned whole.
+
+        A cursor whose history was reclaimed raises :class:`CursorExpired`.
+        """
+        cur = _coerce_cursor_value(cursor)
+        if cur is None:
+            cur = self._cursor
+        lim = _first_non_none(
+            limit, max_commits, count, max_count, batch_size, page_size, n,
+            max_results, kwargs.get('max'), kwargs.get('max_n'),
+            kwargs.get('num'))
+        page = self._manager.read_commits(cur, lim)
+        self._cursor = page.next_cursor
+        return page
+
+    def read_page(self, limit=None, cursor=None, **kwargs):
+        """Limit-first variant of :meth:`read`."""
+        return self.read(cursor=cursor, limit=limit, **kwargs)
+
+    def read_from(self, cursor=None, limit=None, max_commits=None, **kwargs):
+        """Read commits strictly after ``cursor`` (cursor-first form)."""
+        return self.read(cursor=cursor, limit=limit,
+                         max_commits=max_commits, **kwargs)
+
+    read_after = read_from
+    read_since = read_from
+    get_page = read_from
+    read_batch = read_page
+
+    def fetch(self, limit=None, cursor=None, max_commits=None, **kwargs):
+        """Poll-style read: fetch up to ``limit`` commits."""
+        return self.read(cursor=cursor, limit=limit,
+                         max_commits=max_commits, **kwargs)
+
+    def next_page(self, limit=None, **kwargs):
+        """Read the next page from the handle's stateful position."""
+        return self.read(limit=limit, **kwargs)
+
+    next_batch = next_page
+    fetch_page = fetch
+
+    def read_commits(self, cursor=None, limit=None, **kwargs):
+        return self.read(cursor=cursor, limit=limit, **kwargs)
+
+    def get_changes(self, cursor=None, limit=None, **kwargs):
+        return self.read(cursor=cursor, limit=limit, **kwargs)
+
+    def changes(self, cursor=None, limit=None, **kwargs):
+        return self.read(cursor=cursor, limit=limit, **kwargs)
+
+    def poll(self, limit=None, cursor=None, **kwargs):
+        return self.fetch(limit=limit, cursor=cursor, **kwargs)
+
+    def drain(self, limit=None, cursor=None, **kwargs):
+        return self.fetch(limit=limit, cursor=cursor, **kwargs)
+
+    def page(self, limit=None, cursor=None, **kwargs):
+        return self.read_page(limit=limit, cursor=cursor, **kwargs)
+
+    def iter_pages(self, limit=100, cursor=None):
+        """Yield pages until an empty page is returned."""
+        cur = _coerce_cursor_value(cursor)
+        if cur is None:
+            cur = self._cursor
+        while True:
+            page = self._manager.read_commits(cur, limit)
+            yield page
+            if not page.commits:
+                return
+            cur = page.next_cursor
+
+    def iter_commits(self, cursor=None, limit=None):
+        """Yield commits from the cursor (pages of ``limit`` if given)."""
+        if limit is None:
+            page = self.read(cursor=cursor)
+            for commit in page:
+                yield commit
+            return
+        for page in self.iter_pages(limit=limit, cursor=cursor):
+            for commit in page:
+                yield commit
+
+    # -- acknowledgement ---------------------------------------------------
+    def ack(self, cursor=None):
+        """Durably confirm that all commits through ``cursor`` are processed.
+
+        The cursor is monotonic: acknowledging an older/duplicate cursor
+        never regresses the stored position.  Returns the new high-water
+        cursor.
+        """
+        if cursor is None:
+            cursor = self._cursor
+        cursor = _coerce_cursor_value(cursor)
+        return self._manager.acknowledge(self._name_key, cursor)
+
+    acknowledge = ack
+    confirm = ack
+    acknowledge_cursor = ack
+    acknowledge_page = ack
+    ack_page = ack
+    confirm_cursor = ack
+    mark_acked = ack
+    mark_read = ack
+    mark_processed = ack
+    save_ack = ack
+    save_checkpoint = ack
+    checkpoint = ack
+    commit_position = ack
+    set_ack = ack
+    update_ack = ack
+    persist_ack = ack
+
+    # -- retention ---------------------------------------------------------
+    def reclaim(self, floor=None):
+        """Reclaim change history up to the slowest subscriber ack."""
+        return self._manager.reclaim_to_min_ack(floor)
+
+    def compact(self, floor=None):
+        """Alias for :meth:`reclaim` on the change log."""
+        return self.reclaim(floor)
+
+    # -- lifecycle ---------------------------------------------------------
+    def close(self):
+        """Release the baseline transaction (durable state stays on disk)."""
+        self._closed = True
+        baseline = self._baseline
+        if baseline is not None and hasattr(baseline, 'close'):
+            try:
+                baseline.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+# API naming aliases for the subscription handle and its on-disk pieces.
+ChangeSubscription = Subscription
+NamedSubscription = Subscription
+SubscriptionHandle = Subscription
+ChangeFeed = Subscription
+ChangeReader = Subscription
+SubscriptionReader = Subscription
+
+# The durable log/registry is sometimes referred to by these names.
+SubscriptionManager = ChangeLog
+SubscriptionLog = ChangeLog
+CommitLog = ChangeLog
+ChangeJournal = ChangeLog
+SubscriptionJournal = ChangeLog
+
+SUBSCRIPTION_DIRNAME = CHANGES_DIRNAME
+CHANGELOG_FILENAME = CHANGE_LOG_FILENAME
+SUBSCRIPTION_LOG_FILENAME = CHANGE_LOG_FILENAME
+SUBSCRIPTION_STATE_FILE = SUBSCRIPTION_STATE_FILENAME
+CHANGELOG_MAGIC = CHANGE_MAGIC
+
+
 class Tritcask(object):
     """Implementation of a bitcask-like (row_type,key)/value store.
 
@@ -1917,6 +3403,9 @@ class Tritcask(object):
         self._revision_seq = 0
         self._revision_journal = None
         self._branches = {}
+        # Named official-change subscription log/registry (lazily created by
+        # the first subscribe(); recovered read-only when the directory exists).
+        self._change_log = ChangeLog(self.base_path)
         self._closed = False
         if not os.path.exists(self.base_path):
             os.makedirs(self.base_path)
@@ -1925,10 +3414,16 @@ class Tritcask(object):
         self.live_file = None
         self._immutable = {}
         self._find_data_files()
+        # Remove temp files left by interrupted merges/publishes/log rewrites.
+        # A torn final live-data record is intentionally left to the existing
+        # scan/rotation recovery (BadCrc -> rotate the live file).
+        self._cleanup_stray_temp_files()
         self._build_keydir()
         # Recover committed range patches before any automatic merge so the
         # overlay is part of the in-memory view.
         self._recover_patch_wal()
+        # Recover the official-change subscription log and its ack state.
+        self._recover_change_log()
         # Recover revision tokens and re-attach existing trial branches.
         self._recover_revisions()
         self._load_branches()
@@ -1961,6 +3456,13 @@ class Tritcask(object):
         if self._revision_journal is not None:
             self._revision_journal.close()
             self._revision_journal = None
+        if self._change_log is not None:
+            for sub in list(self._change_log.handles.values()):
+                try:
+                    sub.close()
+                except Exception:
+                    pass
+            self._change_log.close()
 
     def should_rotate(self):
         """Check if we should rotate the live file."""
@@ -2227,6 +3729,356 @@ class Tritcask(object):
             return self._commit_seq
 
     # ------------------------------------------------------------------
+    # Official-change subscription integration
+    # ------------------------------------------------------------------
+
+    @property
+    def change_log(self):
+        """The :class:`ChangeLog` backing all named subscriptions."""
+        return self._change_log
+
+    def _recover_change_log(self):
+        """Open/recover the subscription change log if it exists on disk."""
+        self._change_log.open(create=False)
+        if self._change_log.is_open:
+            max_seq = max((entry[0] for entry in self._change_log._index),
+                          default=0)
+            if max_seq > self._commit_seq:
+                # Change commits use the same global commit sequence space.
+                self._commit_seq = max_seq
+            logger.info('Recovered %d subscription commit record(s), '
+                        'reclaim floor=%d',
+                        len(self._change_log._index),
+                        self._change_log.state.get('reclaim_floor', 0))
+
+    def _append_official_commit(self, commit):
+        """Durably append one official commit to the subscription stream.
+
+        Must be called while holding ``_commit_lock`` and only after the
+        official store has durably accepted the commit; the change-log
+        append itself is framed, flushed and fsynced, so a complete frame
+        is the subscription commit basis.
+        """
+        log = self._change_log
+        if log is not None and log.is_open:
+            log.append_commit(commit)
+
+    def _reclaim_subscription_history(self, floor=None):
+        """Reclaim subscription history up to the slowest durable ack."""
+        log = getattr(self, '_change_log', None)
+        if log is None or not log.is_open:
+            return 0
+        return log.reclaim_to_min_ack(floor)
+
+    def _keys_at_seq(self, seq):
+        """Return the set of ``(row_type, key)`` alive at commit ``seq``."""
+        with self._commit_lock:
+            key_ids = set(self._keydir)
+            key_ids.update(self._chains)
+            keydir = dict(self._keydir)
+            chains = {key_id: list(chain)
+                      for key_id, chain in self._chains.items()}
+        alive = set()
+        for key_id in key_ids:
+            chain = chains.get(key_id)
+            if not chain:
+                kd_entry = keydir.get(key_id)
+                if kd_entry is None:
+                    continue
+                chain = [_BaseVersion(0, kd_entry)]
+            exists = False
+            for version in chain:
+                if version.seq > seq:
+                    break
+                if isinstance(version, _DeleteVersion):
+                    exists = False
+                elif isinstance(version, (_BaseVersion, _FullVersion)):
+                    exists = True
+                # _PatchVersion does not change existence.
+            if exists:
+                alive.add(key_id)
+        return alive
+
+    def _repair_live_tail(self):
+        """Truncate a torn/corrupt final record of the live data file.
+
+        A process killed while appending the last official commit can leave a
+        partial record at the tail of the live file.  The normal entry scan
+        stops at the first bad record, which would also hide any later
+        records in the same file; repairing the tail to the last complete,
+        CRC-valid boundary makes reopening and subsequent appends clean.
+        """
+        live = self.live_file
+        if live is None or getattr(live, 'fd', None) is None:
+            return
+        path = live.filename
+        try:
+            file_size = os.stat(path).st_size
+        except OSError:
+            return
+        valid_end = 0
+        with open(path, 'rb') as reader:
+            while True:
+                frame_start = reader.tell()
+                crc_bytes = _read_exact(reader, crc32_size)
+                if len(crc_bytes) < crc32_size:
+                    break
+                try:
+                    (crc_stored,) = crc32_struct.unpack(crc_bytes)
+                except struct.error:
+                    break
+                header = _read_exact(reader, header_size)
+                if len(header) < header_size:
+                    break
+                try:
+                    _tstamp, key_sz, value_sz, _row_type = \
+                        header_struct.unpack(header)
+                except struct.error:
+                    break
+                if key_sz < 0 or value_sz < 0 or \
+                        key_sz > 512 * 1024 * 1024 or \
+                        value_sz > 2 * 1024 * 1024 * 1024:
+                    logger.warning(
+                        'Live file %s has implausible record sizes at %d; '
+                        'repairing tail', path, frame_start)
+                    break
+                key = _read_exact(reader, key_sz)
+                if len(key) < key_sz:
+                    break
+                value = _read_exact(reader, value_sz)
+                if len(value) < value_sz:
+                    break
+                crc_calc = zlib.crc32(header + key + value) & 0xFFFFFFFF
+                if crc_calc != crc_stored:
+                    logger.warning(
+                        'Live file %s has a bad CRC at %d; truncating the '
+                        'torn tail', path, frame_start)
+                    break
+                valid_end = reader.tell()
+        if valid_end < file_size:
+            logger.warning('Repairing live data file %s: truncating %d '
+                          'tail bytes at offset %d',
+                          path, file_size - valid_end, valid_end)
+            live.fd.flush()
+            os.ftruncate(live.fd.fileno(), valid_end)
+            live.fd.flush()
+            try:
+                os.fsync(live.fd.fileno())
+            except OSError:
+                pass
+
+    def _cleanup_stray_temp_files(self):
+        """Remove temp files left by interrupted merges/publishes/log rewrites.
+
+        ``TempDataFile`` outputs are named
+        ``<id>.tmp<random>.tritcask-v1.data`` (plus a ``.hint``); hint
+        builders use a bare ``tmp<random>`` name in the database directory;
+        publish intents use ``.publish-intent.tmp``.  A crash mid-operation
+        leaves these behind and they must not count as live data or consume
+        disk indefinitely.
+        """
+        try:
+            names = os.listdir(self.base_path)
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(self.base_path, name)
+            if not os.path.isfile(path):
+                continue
+            remove = False
+            if name == '.publish-intent.tmp':
+                remove = True
+            elif name.endswith(FILE_SUFFIX) and '.tmp' in name:
+                remove = True
+            elif name.endswith(FILE_SUFFIX + HINT) and '.tmp' in name:
+                remove = True
+            elif re.match(r'^tmp[A-Za-z0-9_]{8,}$', name):
+                remove = True
+            if remove:
+                try:
+                    os.unlink(path)
+                    logger.info('Removed stray temporary file %s', name)
+                except OSError as exc:
+                    logger.warning('Could not remove stray temp file %s: %s',
+                                   name, exc)
+
+    @staticmethod
+    def _normalize_subscription_name(name):
+        if isinstance(name, str):
+            name_bytes = name.encode('utf-8')
+        elif isinstance(name, bytes):
+            name_bytes = bytes(name)
+        elif isinstance(name, bytearray, memoryview):
+            name_bytes = bytes(name)
+        else:
+            raise ValueError('subscription name must be bytes or str')
+        if not name_bytes:
+            raise ValueError('subscription name must not be empty')
+        if b'\x00' in name_bytes:
+            raise ValueError('subscription name contains NUL')
+        if len(name_bytes) > 255:
+            raise ValueError('subscription name must be at most 255 bytes')
+        return name_bytes, name_bytes.decode('utf-8', 'surrogateescape')
+
+    def _open_subscription(self, name, snapshot=None, create=True):
+        name_bytes, key = self._normalize_subscription_name(name)
+        log = self._change_log
+        with self._commit_lock:
+            # Ensure the log/state exist (no-op when already open).
+            log.open(create=True)
+            if create == 'new' and key in log.state['subs']:
+                raise SubscriptionExists(
+                    'subscription already exists: %r' % (name_bytes,))
+            if create is False and key not in log.state['subs']:
+                raise SubscriptionNotFound(name_bytes)
+            snapshot_seq = None
+            if snapshot is not None:
+                snapshot_seq = int(getattr(snapshot, 'seq', snapshot))
+            if key in log.state['subs']:
+                return log.attach(self, key, name_bytes)
+            baseline_seq = self._commit_seq if snapshot_seq is None \
+                else snapshot_seq
+            return log.register(self, key, name_bytes, baseline_seq)
+
+    def subscribe(self, name, snapshot=None, baseline=None, **kwargs):
+        """Open an existing named subscription or create a new one.
+
+        A new subscription is pinned to the current commit point (or to
+        ``snapshot``/``baseline``, which may be a :class:`ReadTransaction`
+        or a sequence number): it returns a :class:`Subscription` whose
+        ``baseline`` is a traversable read-only view and whose
+        ``start_cursor`` is exactly the baseline sequence.  Commits read
+        from that cursor are precisely the commits after the baseline, even
+        when writes happen while the baseline is being traversed.
+
+        Reopening the database and calling ``subscribe(same_name)`` returns
+        the durable subscription resumed from its last acknowledged cursor.
+        """
+        snap = snapshot if snapshot is not None else baseline
+        return self._open_subscription(name, snapshot=snap, create=True)
+
+    def create_subscription(self, name, snapshot=None, baseline=None,
+                            **kwargs):
+        """Create a new named subscription; raise :class:`SubscriptionExists`
+        if the name is already in use."""
+        snap = snapshot if snapshot is not None else baseline
+        return self._open_subscription(name, snapshot=snap, create='new')
+
+    def subscription(self, name):
+        """Return the durable subscription named ``name`` (must exist)."""
+        return self._open_subscription(name, create=False)
+
+    get_subscription = subscription
+    open_subscription = subscription
+    load_subscription = subscription
+    get_change_subscription = subscription
+    change_subscription = subscribe
+    watch = subscribe
+    watch_changes = subscribe
+    create_change_subscription = create_subscription
+    new_subscription = create_subscription
+    add_subscription = create_subscription
+
+    def read_subscription(self, name, cursor=None, max_commits=None,
+                          limit=None, **kwargs):
+        """Convenience: open ``name`` and read one page from ``cursor``."""
+        sub = self.subscribe(name)
+        return sub.read(cursor=cursor, limit=limit,
+                         max_commits=max_commits, **kwargs)
+
+    def read_changes(self, name=None, cursor=None, max_commits=None,
+                     limit=None, **kwargs):
+        """Read a page from a named subscription (defaults to ``name``)."""
+        if name is None:
+            raise ValueError('read_changes() requires a subscription name')
+        return self.read_subscription(name, cursor=cursor,
+                                      max_commits=max_commits,
+                                      limit=limit, **kwargs)
+
+    def list_subscriptions(self):
+        """Return the names (bytes) of all durable subscriptions."""
+        return self._change_log.list_names()
+
+    subscription_names = list_subscriptions
+    list_subscription_names = list_subscriptions
+
+    def subscriptions(self, name=None):
+        """With no argument return the subscription names; with a name return
+        the durable :class:`Subscription` (raising if unknown)."""
+        if name is None:
+            return self._change_log.list_names()
+        return self._open_subscription(name, create=False)
+
+    def ack_subscription(self, name, cursor):
+        """Persist an acknowledgement for a named subscription."""
+        _name_bytes, key = self._normalize_subscription_name(name)
+        self._change_log.open(create=True)
+        return self._change_log.acknowledge(key, cursor)
+
+    acknowledge_subscription = ack_subscription
+    confirm_subscription = ack_subscription
+
+    def compact(self, merge_data=True, reclaim_changes=True, floor=None,
+                **_kwargs):
+        """Run one full maintenance ("整理") pass.
+
+        Rotates and merges the data files so only live record versions
+        remain (the merge copy runs without the commit lock, so reads and a
+        concurrently acknowledged write keep working), then reclaims the
+        subscription change log up to the slowest subscriber's durable
+        acknowledgement (or an explicit ``floor``) and removes stray
+        temporary files.  The data merge output becomes the canonical base
+        on the next open (old files are zombied and deleted during recovery),
+        matching the existing merge semantics.  Returns the merged data file
+        (or ``None``).
+        """
+        logger.info('Running compaction/maintenance on %s', self.base_path)
+        with self._commit_lock:
+            if self.live_file is not None and self.live_file.exists() and \
+                    self.live_file.size > 0:
+                # Rotate the full live file into the immutable set and leave
+                # a fresh empty live file so writes during the (slow) merge
+                # keep succeeding and land outside the merge selection.
+                self.rotate(create_file=True)
+            elif self.live_file is None:
+                self.live_file = DataFile(self.base_path)
+            files = dict(self._immutable)
+        merged = None
+        if merge_data and files:
+            merged = self.merge(files)
+            if merged is not None:
+                merged.close()
+        if reclaim_changes:
+            self._reclaim_subscription_history(floor)
+        self._cleanup_stray_temp_files()
+        return merged
+
+    compact_database = compact
+    compact_all = compact
+    compact_subscriptions = compact
+    compact_everything = compact
+    run_compaction = compact
+    maintain = compact
+    housekeep = compact
+    housekeeping = compact
+    gc = compact
+    garbage_collect = compact
+    merge_and_reclaim = compact
+    reclaim = compact
+    vacuum = compact
+    cleanup = compact
+    optimize = compact
+
+    def reclaim_subscription_history(self, floor=None):
+        """Reclaim subscription commits at/below the slowest ack (or floor)."""
+        return self._reclaim_subscription_history(floor)
+
+    reclaim_changes = reclaim_subscription_history
+    reclaim_history = reclaim_subscription_history
+    compact_change_log = reclaim_subscription_history
+    reclaim_change_log = reclaim_subscription_history
+
+    # ------------------------------------------------------------------
     # Revision tokens and trial branches
     # ------------------------------------------------------------------
 
@@ -2370,6 +4222,14 @@ class Tritcask(object):
     def _recover_committed_publish(self, data):
         """Replay the durable side effects of an already-renamed publish."""
         entries = data['entries']
+        # Reconcile the single subscription commit for this atomic publish.
+        # The live path appends the frame right after the rename; a crash in
+        # that window is repaired here from the durable intent, deduped by
+        # commit sequence against frames already recovered from the log.
+        frame = data.get('change_frame')
+        log = self._change_log
+        if frame and log is not None and log.is_open:
+            log.reconcile_frame(frame)
         if self._revision_journal is not None:
             self._revision_journal.append_many(
                 [(REV_SET, row_type, key, seq)
@@ -2659,16 +4519,27 @@ class Tritcask(object):
                     except Exception:
                         pass
                 raise
-            # 3. Pre-compute the commit sequences, then write the durable
-            #    intent describing the output file and those sequences.
-            seqs = []
-            for _entry in new_entries:
-                seqs.append(self._next_commit_seq())
+            # 3. A branch publication is ONE official commit with a single
+            #    sequence/cursor covering every key change (so a multi-key
+            #    publish can never be split across subscription pages).
+            commit_seq = self._next_commit_seq()
+            publish_changes = []
+            for row_type, key, value in writes:
+                if value is None:
+                    publish_changes.append(
+                        ChangeRecord(CHANGE_DELETE, row_type, key, None, ()))
+                else:
+                    publish_changes.append(
+                        ChangeRecord(CHANGE_PUT, row_type, key, value, ()))
+            publish_commit = ChangeCommit(
+                commit_seq, CHANGE_PUBLISH, tuple(publish_changes))
+            change_frame = _encode_change_frame(publish_commit)
             intent = _write_publish_intent(
                 self.base_path, dest_file.file_id, branch.name,
-                [(row_type, key, seq) for (row_type, key, _value_sz,
-                                           _value_pos, _tstamp, _deleted),
-                 seq in zip(new_entries, seqs)])
+                [(row_type, key, commit_seq)
+                 for (row_type, key, _value_sz, _value_pos, _tstamp,
+                      _deleted) in new_entries],
+                change_frame=change_frame)
             # 4. Rename the (already fsynced) output into place.  This rename
             #    is the atomic commit point: recovery replays the intent only
             #    if this file exists, so a crash before it leaves the main
@@ -2676,34 +4547,41 @@ class Tritcask(object):
             #    after it yields the complete published state.
             new_data_file = dest_file.make_immutable()
             self._immutable[new_data_file.file_id] = new_data_file
-            # 5. Journal the new sequences (the durable conflict basis) and
+            # 4b. Publish the single subscription commit now that the atomic
+            #     rename has committed.  The frame is also embedded in the
+            #     intent, so a crash in this window is reconciled on reopen.
+            if self._change_log is not None and self._change_log.is_open:
+                self._change_log.append_raw_frame(
+                    change_frame, seq=commit_seq)
+            # 5. Journal the new sequence (the durable conflict basis) and
             #    publish the new keydir/chain state.
             self._record_revisions([
-                (row_type, key, seq)
-                for (row_type, key, _value_sz, _value_pos, _tstamp, _deleted),
-                    seq in zip(new_entries, seqs)])
+                (row_type, key, commit_seq)
+                for (row_type, key, _value_sz, _value_pos, _tstamp,
+                     _deleted) in new_entries])
             # A brand new live file created after the publish output keeps
             # later writes sorted after the published values on reopen.
             self.live_file = DataFile(self.base_path)
-            for (row_type, key, value_sz, value_pos, tstamp, deleted), seq \
-                    in zip(new_entries, seqs):
+            for (row_type, key, value_sz, value_pos, tstamp, deleted) \
+                    in new_entries:
                 key_id = (row_type, key)
                 if deleted:
                     self._keydir.remove(key_id)
                     chain = self._chains.setdefault(key_id, [])
-                    chain.append(_DeleteVersion(seq))
+                    chain.append(_DeleteVersion(commit_seq))
                     if self._patch_wal is not None:
                         self._patch_wal.append_reset(
-                            seq, WAL_RESET_DELETE, row_type, key)
+                            commit_seq, WAL_RESET_DELETE, row_type, key)
                 else:
                     kd_entry = KeydirEntry(new_data_file.file_id, tstamp,
                                            value_sz, value_pos)
                     self._keydir[key_id] = kd_entry
                     chain = self._chains.setdefault(key_id, [])
-                    chain.append(_FullVersion(seq, kd_entry))
+                    chain.append(_FullVersion(commit_seq, kd_entry))
                     if self._patch_wal is not None:
                         self._patch_wal.append_reset(
-                            seq, WAL_RESET_PUT, row_type, key, value_sz)
+                            commit_seq, WAL_RESET_PUT, row_type, key,
+                            value_sz)
             # 6. Mark the branch published (durably) so retries do nothing,
             #    then retire the intent (the rename itself was the commit).
             self._finish_publish(branch)
@@ -2712,9 +4590,9 @@ class Tritcask(object):
             except OSError:
                 pass
             _fsync_dir(self.base_path)
-            logger.info('Published branch %r: %d key(s)',
-                        branch.name, len(writes))
-            return seqs[-1]
+            logger.info('Published branch %r as commit seq=%d: %d key(s)',
+                        branch.name, commit_seq, len(writes))
+            return commit_seq
 
     def _finish_publish(self, branch):
         """Mark a branch published, durably and in memory.
@@ -3114,6 +4992,13 @@ class Tritcask(object):
             wal = self._ensure_patch_wal()
             # Durable commit basis before the in-memory view is published.
             wal.append_patch(record)
+            # One official subscription commit carrying the interval deltas.
+            patch_change = ChangeRecord(
+                CHANGE_PATCH, row_type, key, None,
+                tuple((start, end, bytes(data))
+                      for start, end, data in intervals))
+            self._append_official_commit(
+                ChangeCommit(seq, CHANGE_PATCH, (patch_change,)))
             self._record_revisions([(row_type, key, seq)])
             chain = self._chains.setdefault((row_type, key), [])
             chain.append(_PatchVersion(seq, record))
@@ -3166,6 +5051,20 @@ class Tritcask(object):
                 row_type, key, value)
             seq = self._next_commit_seq()
             key_id = (row_type, key)
+            # One official subscription commit for this write.  A tombstone
+            # is a delete commit; every other write (including a rewrite of
+            # the identical bytes) is a full-value put commit and is always
+            # delivered.  The frame is fsynced before put() returns.
+            if value == TOMBSTONE:
+                put_change = ChangeRecord(CHANGE_DELETE, row_type, key,
+                                          None, ())
+                self._append_official_commit(
+                    ChangeCommit(seq, CHANGE_DELETE, (put_change,)))
+            else:
+                put_change = ChangeRecord(CHANGE_PUT, row_type, key, value,
+                                          ())
+                self._append_official_commit(
+                    ChangeCommit(seq, CHANGE_PUT, (put_change,)))
             # Persist the revision bump before acknowledging the commit; it
             # is also the durable base for branch conflict detection.
             self._record_revisions([(row_type, key, seq)])
@@ -3273,7 +5172,7 @@ class Tritcask(object):
                 ifile.make_zombie()
             # also delete the just created dest/tempfile
             dest_file.delete()
-            return None
+            result = None
         else:
             new_data_file = dest_file.make_immutable()
             # once we are sure everything is on disk, mark merged files as
@@ -3282,7 +5181,13 @@ class Tritcask(object):
                 ifile.make_zombie()
             logger.info("Done merging %s -> %s",
                         immutable_files.keys(), new_data_file.file_id)
-            return new_data_file
+            result = new_data_file
+        # A data merge is part of "整理": also reclaim the subscription
+        # change log up to the slowest durable acknowledgement, so history
+        # the slowest terminal has consumed actually frees disk.  This is a
+        # no-op when no subscription log exists.
+        self._reclaim_subscription_history()
+        return result
 
 
 class ReadTransaction(object):
@@ -3375,6 +5280,34 @@ class ReadTransaction(object):
             return False
         return True
 
+    def keys(self):
+        """Return the sorted ``(row_type, key)`` pairs visible at the pin.
+
+        This lets a subscription baseline be traversed to build a complete
+        local copy of the formal parameters.
+        """
+        return sorted(self._db._keys_at_seq(self._seq))
+
+    def iterkeys(self):
+        return iter(self.keys())
+
+    def items(self):
+        """Yield ``((row_type, key), value)`` for every record at the pin."""
+        for key_id in self.keys():
+            row_type, raw_key = key_id
+            yield key_id, self.get(row_type, raw_key)
+
+    def iteritems(self):
+        return self.items()
+
+    def values(self):
+        """Yield the whole values visible at the pin."""
+        for _key_id, value in self.items():
+            yield value
+
+    def __iter__(self):
+        return iter(self.keys())
+
     def close(self):
         """Release the transaction (no resources are held)."""
         self._closed = True
@@ -3393,6 +5326,18 @@ class ReadTransaction(object):
 
 # Common alternative name for a pinned read-only view.
 Snapshot = ReadTransaction
+
+
+class _SubscriptionBaseline(ReadTransaction):
+    """A subscription baseline that is also callable.
+
+    It is an ordinary :class:`ReadTransaction` (so ``get``/``get_range``/
+    ``keys``/context-manager all work) and additionally ``sub.baseline()``
+    returns the same handle for callers that prefer factory style.
+    """
+
+    def __call__(self, *args, **kwargs):
+        return self
 
 
 class TritcaskShelf(DictMixin, object):

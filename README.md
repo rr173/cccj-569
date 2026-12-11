@@ -144,3 +144,91 @@ fsynced and renamed into place, so a crash mid-publish leaves either the
 complete old state or the complete new state, never a half-applied set, and
 the branch remains retryable.
 
+### Named official-change subscriptions
+
+An inspection terminal keeps a local replica of the official parameters.
+To stay in sync across disconnects it subscribes to the *official* commit
+stream with a durable name:
+
+```python
+import tritcask
+
+db = tritcask.Tritcask("/tmp/tcask", auto_merge=False)
+db.put(0, b"calibration-mirror", image_4MiB)
+
+sub = db.subscribe(b"inspection-terminal")   # create-or-open by name
+baseline = sub.baseline                      # traversable ReadTransaction
+start = sub.start_cursor                     # == baseline.seq
+image = baseline.get(0, b"calibration-mirror")
+for row_type, key in baseline.keys():        # traverse the whole baseline
+    local_copy[(row_type, key)] = baseline.get(row_type, key)
+baseline.close()
+```
+
+The baseline is a normal pinned read-only transaction (`get`, `get_range`,
+`keys`, `items`, context manager); the starting cursor is exactly its commit
+sequence.  Even if the workstation writes while the baseline is being read,
+reading from that cursor joins the commits strictly after the baseline with
+no gap and no overlap.
+
+Each read returns an ordered page of whole commits and the cursor for the
+next read:
+
+```python
+page = sub.read(start, max_commits=16)       # cursor-first form
+for commit in page:                          # Commit objects, in commit order
+    for change in commit.changes:            # one or more key changes
+        if change.kind == tritcask.CHANGE_PUT:      # 'put'
+            replica[(change.row_type, change.key)] = change.value
+        elif change.kind == tritcask.CHANGE_DELETE: # 'delete'
+            replica.pop((change.row_type, change.key), None)
+        elif change.kind == tritcask.CHANGE_PATCH:  # 'patch'
+            buf = bytearray(replica[(change.row_type, change.key)])
+            for start, end, data in change.intervals:
+                buf[start:end] = data
+            replica[(change.row_type, change.key)] = bytes(buf)
+if page:
+    sub.ack(page.next_cursor)                # durable per-name progress
+    cursor = page.next_cursor
+```
+
+`page.commits` (also `page.changes`/`page.entries`) is a tuple of
+`ChangeCommit`; each commit has `.seq`/`.cursor` and `.changes`, and the page
+has `.next_cursor` (also `.cursor`/`.next`) and `.has_more`.  The limit
+counts **commits**, never key changes: one atomic multi-key branch
+publication is a single `publish` commit whose `changes` list holds every
+put/delete together and is never split across pages.  Ordinary `put`,
+`patch` and `delete` are each one commit, and a write that stores the same
+bytes as the current value is still delivered.  Unpublished trial branches,
+rejected publications and compaction/merge activity produce no commits.
+Every delivered put carries its full value and every patch carries its
+interval deltas, so the replica can be rebuilt from the baseline plus the
+commits without querying the current store.
+
+Acknowledgement is durable and monotonic per subscription name:
+
+```python
+sub.ack(page.next_cursor)     # also accepts a page object or its cursor
+sub.ack(older_cursor)         # duplicate/older ack never moves progress back
+db.shutdown()
+
+db = tritcask.Tritcask("/tmp/tcask", auto_merge=False)
+sub = db.subscribe(b"inspection-terminal")
+sub.ack_cursor                # last confirmed cursor, persisted in changes/state.json
+page = sub.read()             # resumes from the last ack
+```
+
+Two named subscriptions acknowledge independently at different speeds.
+History is reclaimed by `db.compact()` (which rotates/merges the data files
+and rewrites `changes/changelog.log`) and automatically at the end of
+`db.merge(...)`: commits at or below the **slowest** subscription's ack are
+removed, so a fast subscriber confirming everything never frees history a
+slow subscriber still needs.  A cursor older than the durable reclaim
+watermark raises `tritcask.CursorExpired` (aliases `HistoryReclaimed`,
+`ChangeHistoryExpired`, ...) instead of silently jumping to a newer
+position; the caller re-baselines or resumes from its own ack.
+
+The change log is a CRC-framed, fsynced append log with torn-tail recovery
+and atomic prefix rewrites, so a process killed mid-commit never delivers a
+partial commit and acknowledged commits are never lost; a crash mid-compaction
+leaves ack state intact and stale temporary files are removed on reopen.
