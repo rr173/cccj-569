@@ -104,6 +104,65 @@ behavior continues to work alongside the new operations, and databases created
 by older versions (no `patches.wal`) open and operate normally; the WAL is
 created lazily by the first patch.
 
+### Named recovery points (backups on a separate disk)
+
+A still-open read-only transaction can be registered as a *named recovery
+point* inside a backup directory (for example a spare disk mounted on a
+different filesystem). The point captures exactly the official records visible
+to that transaction at its open time — category, binary key and value, with
+the partial rewrites visible then already materialized and without any record
+that had been deleted. A backup is self-contained: restoring a point needs
+only the backup directory, never the source library, and produces an ordinary
+Tritcask library that can be reopened and read/written.
+
+```
+import tritcask
+
+backup_dir = "/mnt/spare/calibration"
+
+txn_before = db.read_transaction()
+db.register_recovery_point(txn_before, backup_dir, b"before-maintenance")
+# ... maintenance work, including merges, patches and deletes ...
+txn_after = db.read_transaction()
+db.register_recovery_point(txn_after, backup_dir, b"after-maintenance")
+
+tritcask.list_recovery_points(backup_dir)   # [b'after-maintenance', b'before-maintenance']
+
+# Names are unique per backup directory: a duplicate raises
+# RecoveryPointExists and the existing point stays fully usable.
+try:
+    db.register_recovery_point(txn_after, backup_dir, b"before-maintenance")
+except tritcask.RecoveryPointExists:
+    pass
+
+# Restore into an empty directory; the result is a normal read/write library.
+tritcask.restore_recovery_point(backup_dir, b"before-maintenance", "/tmp/restore")
+restored = tritcask.Tritcask("/tmp/restore")
+
+# Retire an expired point and reclaim the space it exclusively used.
+tritcask.retire_recovery_point(backup_dir, b"before-maintenance")
+```
+
+The same operations are available on a `tritcask.RecoveryStore(backup_dir)`
+handle (`register`, `list_points`, `restore`, `retire`, plus aliases such as
+`recover`/`evict_point`). Each transaction is pinned at its own commit
+sequence, so two transactions opened at different times register two distinct
+points even if a key is overwritten or deleted while a backup is running, and
+even while a source merge is in progress; writes to the source are not blocked
+by an ongoing backup.
+
+Value bytes are stored content-addressed and shared between points (the same
+bytes occupy one object on the backup disk), so a second point that replaces
+only 4 of 16 four-MiB values adds just the four new images plus small
+manifests: on the reference workload the two points together allocate at most
+~80 MiB, and after retiring the first point at most ~64 MiB remain.
+Registration is staged and only published by an atomic registry replacement,
+so a crash mid-registration leaves no listable/restorable point (its partial
+files are swept on the next open), while a point that finished committing but
+whose reply was lost is fully available. Retirement unpublishes the name
+before deleting any bytes, so a crash while retiring leaves every remaining
+point complete and restorable. Recovery points cover official records only.
+
 ### Durable trial branches
 
 A read-only transaction can spawn a named, durable trial branch whose baseline

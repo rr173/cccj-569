@@ -33,6 +33,7 @@
 from __future__ import division
 
 import contextlib
+import hashlib
 import json
 import logging
 import mmap
@@ -4896,6 +4897,68 @@ class Tritcask(object):
     get_snapshot = read_transaction
     snapshot_transaction = read_transaction
 
+    # ------------------------------------------------------------------
+    # Named recovery points (backups on a separate disk)
+    # ------------------------------------------------------------------
+
+    def register_recovery_point(self, transaction, backup_dir, name):
+        """Register an open read-only transaction as a named recovery point.
+
+        The point captures exactly the official records visible to
+        ``transaction`` (a :class:`ReadTransaction` still open on this
+        library) at its pinned commit time, including partial rewrites and
+        excluding records already deleted then.  Everything needed to restore
+        the point is written into ``backup_dir``; the source library is not
+        needed afterwards.  Names are unique per backup directory and a
+        duplicate raises :class:`RecoveryPointExists` without touching the
+        existing point.
+        """
+        if getattr(transaction, '_db', None) is not self:
+            raise ValueError(
+                'the read-only transaction was opened by a different '
+                'Tritcask instance')
+        store = RecoveryStore(backup_dir)
+        try:
+            return store.register(transaction, name)
+        finally:
+            store.close()
+
+    register_backup = register_recovery_point
+    create_recovery_point = register_recovery_point
+    save_recovery_point = register_recovery_point
+    backup = register_recovery_point
+
+    @staticmethod
+    def list_recovery_points(backup_dir):
+        """List the committed recovery point names in ``backup_dir``."""
+        store = RecoveryStore(backup_dir)
+        try:
+            return store.list_points()
+        finally:
+            store.close()
+
+    @staticmethod
+    def restore_recovery_point(backup_dir, name, target_dir):
+        """Restore recovery point ``name`` to an empty ``target_dir``.
+
+        The result is an ordinary Tritcask library that can be reopened and
+        read/written independently.
+        """
+        store = RecoveryStore(backup_dir)
+        try:
+            return store.restore(name, target_dir)
+        finally:
+            store.close()
+
+    @staticmethod
+    def retire_recovery_point(backup_dir, name):
+        """Retire (淘汰) recovery point ``name`` and reclaim its space."""
+        store = RecoveryStore(backup_dir)
+        try:
+            return store.retire(name)
+        finally:
+            store.close()
+
     def get_range(self, row_type, key, start=None, end=None, length=None,
                    **kwargs):
         """Return the half-open byte range ``[start, end)`` of a value.
@@ -5338,6 +5401,719 @@ class _SubscriptionBaseline(ReadTransaction):
 
     def __call__(self, *args, **kwargs):
         return self
+
+
+# ---------------------------------------------------------------------------
+# Named recovery points (backups on a separate disk).
+#
+# A recovery point is a durable, named capture of the *official* record state
+# visible to one read-only transaction at the moment that transaction was
+# opened.  It lives entirely inside a backup directory (typically a different
+# filesystem from the source library) and is self-contained: restoring a point
+# never needs the source library, only the backup directory.
+#
+# Layout of a backup directory::
+#
+#     .tritcask-recovery/
+#         registry.json        the durable, atomically replaced point index
+#         registry.lock        cross-process advisory lock (flock)
+#         objects/<aa>/<bb>/<sha256>   content-addressed value store
+#         staging/<uuid>       in-progress registration work area
+#         points/<name>/manifest       one framed, CRC-checked manifest
+#
+# Value bytes are content-addressed and shared: two points storing the same
+# value reference one object (its sha256), so identical bytes are written and
+# allocated exactly once on the backup disk and a second point that changes
+# only a few 4 MiB images costs only the new images plus a tiny manifest.
+# Registration writes everything into a private staging area and only
+# publishes via an atomic registry replacement; a crash mid-registration
+# therefore leaves no point that can be listed or restored, and its staging
+# leftovers are swept on the next open.  Retirement removes the point first
+# and only then unlinks now-orphaned objects, so a crash while retiring never
+# damages the points that remain.
+# ---------------------------------------------------------------------------
+
+RECOVERY_DIRNAME = '.tritcask-recovery'
+RECOVERY_OBJECTS_DIRNAME = 'objects'
+RECOVERY_POINTS_DIRNAME = 'points'
+RECOVERY_STAGING_DIRNAME = 'staging'
+RECOVERY_REGISTRY_FILENAME = 'registry.json'
+RECOVERY_LOCK_FILENAME = 'registry.lock'
+RECOVERY_MANIFEST_FILENAME = 'manifest'
+RECOVERY_PLAN_FILENAME = 'plan'
+RECOVERY_MARKER_FILENAME = 'version'
+RECOVERY_FORMAT_VERSION = 1
+
+RECOVERY_MANIFEST_MAGIC = b'TRPM'  # Tritcask Recovery Point Manifest
+RECOVERY_MANIFEST_VERSION = 1
+
+RECOVERY_NAME_MAX = 255
+
+
+class RecoveryError(Exception):
+    """Base class for recovery-point failures."""
+
+
+class RecoveryPointExists(RecoveryError):
+    """A recovery point with that name already exists in the backup dir."""
+
+
+class RecoveryPointNotFound(KeyError, RecoveryError):
+    """The named recovery point does not exist (or never finished)."""
+
+    def __init__(self, name):
+        self.name = name
+        super(RecoveryPointNotFound, self).__init__(
+            'no recovery point named %r' % (name,))
+
+
+class RecoveryDirectoryError(RecoveryError):
+    """The target directory is missing, non-empty or not a recovery store."""
+
+
+def _normalize_recovery_name(name):
+    """Validate and normalize a recovery point name to bytes."""
+    if isinstance(name, str):
+        name_bytes = name.encode('utf-8')
+    elif isinstance(name, (bytes, bytearray, memoryview)):
+        name_bytes = bytes(name)
+    else:
+        raise ValueError('recovery point name must be bytes or str')
+    if not name_bytes:
+        raise ValueError('recovery point name must not be empty')
+    if len(name_bytes) > RECOVERY_NAME_MAX:
+        raise ValueError('recovery point name must be at most %d bytes'
+                         % RECOVERY_NAME_MAX)
+    if b'\x00' in name_bytes or b'/' in name_bytes or os.sep.encode() \
+            in name_bytes or name_bytes in (b'.', b'..'):
+        raise ValueError('recovery point name contains invalid characters')
+    return name_bytes
+
+
+def _recovery_object_relative_path(digest_hex):
+    """Sharded relative path of an object inside the object store."""
+    return os.path.join(digest_hex[:2], digest_hex[2:4], digest_hex)
+
+
+def _encode_recovery_manifest(point):
+    """Serialize one recovery-point manifest (with a trailing CRC)."""
+    body = bytearray()
+    body += RECOVERY_MANIFEST_MAGIC
+    body += struct.pack('>B', RECOVERY_MANIFEST_VERSION)
+    body += struct.pack('>Q', int(point['seq']))
+    entries = point['entries']
+    body += struct.pack('>I', len(entries))
+    for entry in entries:
+        row_type, key, value_len, digest_hex = entry
+        key_bytes = bytes(key)
+        digest_bytes = bytes(bytearray.fromhex(digest_hex))
+        body += struct.pack('>iI', int(row_type), len(key_bytes))
+        body += key_bytes
+        body += struct.pack('>QI', int(value_len), len(digest_bytes))
+        body += digest_bytes
+    body += crc32_struct.pack(zlib.crc32(bytes(body)) & 0xFFFFFFFF)
+    return bytes(body)
+
+
+def _decode_recovery_manifest(blob):
+    """Deserialize a recovery-point manifest produced by the encoder."""
+    if len(blob) < 4 + 1 + 8 + 4 + 4:
+        raise ValueError('recovery manifest too short')
+    if blob[:4] != RECOVERY_MANIFEST_MAGIC:
+        raise ValueError('bad recovery manifest magic')
+    if blob[4] != RECOVERY_MANIFEST_VERSION:
+        raise ValueError('unsupported recovery manifest version: %r'
+                         % (blob[4],))
+    stored_crc = struct.unpack_from('>I', blob, len(blob) - 4)[0]
+    if stored_crc != (zlib.crc32(blob[:-4]) & 0xFFFFFFFF):
+        raise BadCrc(stored_crc, zlib.crc32(blob[:-4]) & 0xFFFFFFFF)
+    pos = 5
+    seq = struct.unpack_from('>Q', blob, pos)[0]
+    pos += 8
+    n_entries = struct.unpack_from('>I', blob, pos)[0]
+    pos += 4
+    entries = []
+    for _ in range(n_entries):
+        row_type, key_len = struct.unpack_from('>iI', blob, pos)
+        pos += 8
+        key = blob[pos:pos + key_len]
+        pos += key_len
+        value_len, digest_len = struct.unpack_from('>QI', blob, pos)
+        pos += 12
+        if pos + digest_len > len(blob) - 4:
+            raise ValueError('truncated recovery manifest entry')
+        digest_hex = blob[pos:pos + digest_len].hex()
+        pos += digest_len
+        entries.append((row_type, key, value_len, digest_hex))
+    return seq, tuple(entries)
+
+
+class RecoveryStore(object):
+    """A directory of named, self-contained recovery points.
+
+    Open one backup directory, register read-only transactions from any
+    source library as named recovery points, list/restore/retire them.  The
+    store is durable and may be reopened independently of every source
+    library; a restored point materializes into an empty directory as an
+    ordinary, fully writable :class:`Tritcask` library.
+    """
+
+    def __init__(self, backup_dir):
+        self.backup_dir = os.path.abspath(backup_dir)
+        self._lock = threading.RLock()
+        self._lock_fd = None
+        self.root = os.path.join(self.backup_dir, RECOVERY_DIRNAME)
+        self.objects_dir = os.path.join(self.root,
+                                        RECOVERY_OBJECTS_DIRNAME)
+        self.points_dir = os.path.join(self.root, RECOVERY_POINTS_DIRNAME)
+        self.staging_dir = os.path.join(self.root, RECOVERY_STAGING_DIRNAME)
+        self.registry_path = os.path.join(self.root,
+                                          RECOVERY_REGISTRY_FILENAME)
+        self.lock_path = os.path.join(self.root, RECOVERY_LOCK_FILENAME)
+        self._registry = {'version': RECOVERY_FORMAT_VERSION, 'points': {}}
+        self._closed = False
+        self.open()
+
+    # -- lifecycle --------------------------------------------------------
+    def open(self):
+        """(Re)open the backup directory and reconcile any crash leftovers."""
+        with self._lock:
+            if not os.path.exists(self.backup_dir):
+                raise RecoveryDirectoryError(
+                    'backup directory does not exist: %r' % (self.backup_dir,))
+            if not os.path.isdir(self.backup_dir):
+                raise RecoveryDirectoryError(
+                    'backup path is not a directory: %r' % (self.backup_dir,))
+            if not os.path.isdir(self.root):
+                os.makedirs(self.objects_dir)
+                os.makedirs(self.points_dir)
+                os.makedirs(self.staging_dir)
+                marker = os.path.join(self.root, RECOVERY_MARKER_FILENAME)
+                with open(marker, 'wb') as fobj:
+                    fobj.write(b'tritcask recovery store v%d\n'
+                               % RECOVERY_FORMAT_VERSION)
+                    fobj.flush()
+                    os.fsync(fobj.fileno())
+                _fsync_dir(self.root)
+            self._lock_fd = open(self.lock_path, 'a+b')
+            self._load_registry_locked()
+            self._reconcile_locked()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            if self._lock_fd is not None:
+                try:
+                    self._lock_fd.close()
+                except OSError:
+                    pass
+                self._lock_fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    # -- locking ----------------------------------------------------------
+    def _acquire_store_lock(self, shared):
+        """Take the cross-process advisory lock (no-op without fcntl)."""
+        if self._lock_fd is None:
+            return
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - non-POSIX fallback
+            return
+        flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(self._lock_fd.fileno(), flags)
+
+    def _release_store_lock(self):
+        if self._lock_fd is None:
+            return
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover
+            return
+        fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_UN)
+
+    # -- registry ---------------------------------------------------------
+    def _load_registry_locked(self):
+        try:
+            with open(self.registry_path, 'rb') as fobj:
+                data = json.loads(fobj.read().decode('utf-8'))
+        except OSError:
+            data = None
+        except (ValueError, UnicodeDecodeError) as exc:
+            logger.warning('Recovery registry %s is unreadable (%s); '
+                           'starting empty', self.registry_path, exc)
+            data = None
+        if isinstance(data, dict) and isinstance(data.get('points'), dict):
+            points = {}
+            for name, point in data['points'].items():
+                try:
+                    points[name] = {
+                        'name': name,
+                        'seq': int(point['seq']),
+                        'entries': [self._entry_from_json(entry)
+                                    for entry in point['entries']],
+                    }
+                except (KeyError, TypeError, ValueError):
+                    logger.warning('Ignoring malformed recovery point %r',
+                                   name)
+            self._registry = {'version': int(data.get(
+                'version', RECOVERY_FORMAT_VERSION)), 'points': points}
+        else:
+            self._registry = {'version': RECOVERY_FORMAT_VERSION,
+                              'points': {}}
+
+    @staticmethod
+    def _entry_to_json(entry):
+        """Encode a ``(row_type, key, value_len, digest)`` entry for JSON."""
+        row_type, key, value_len, digest_hex = entry
+        return [int(row_type), bytes(key).hex(), int(value_len),
+                str(digest_hex)]
+
+    @staticmethod
+    def _entry_from_json(entry):
+        row_type, key_hex, value_len, digest_hex = entry
+        return (int(row_type), bytes(bytearray.fromhex(str(key_hex))),
+                int(value_len), str(digest_hex))
+
+    def _save_registry_locked(self):
+        tmp = self.registry_path + '.tmp'
+        # Encode at the boundary so in-memory tuples (including points just
+        # reloaded from an earlier registry) are always JSON-safe.
+        serializable = {
+            'version': self._registry['version'],
+            'points': {
+                name: {'name': name, 'seq': int(point['seq']),
+                       'entries': [self._entry_to_json(entry)
+                                   for entry in point['entries']]}
+                for name, point in self._registry['points'].items()},
+        }
+        payload = json.dumps(serializable, ensure_ascii=True,
+                             sort_keys=True, indent=2).encode('utf-8')
+        with open(tmp, 'wb') as fobj:
+            fobj.write(payload)
+            fobj.flush()
+            os.fsync(fobj.fileno())
+        os.replace(tmp, self.registry_path)
+        _fsync_dir(self.root)
+
+    def _reconcile_locked(self):
+        """Drop stale staging work and point dirs missing from the registry.
+
+        A point is only ever published through the atomic registry replace,
+        so anything not present in the registry is an interrupted
+        registration and must remain invisible after a reopen.
+        """
+        if not os.path.isdir(self.staging_dir):
+            os.makedirs(self.staging_dir)
+        for name in list(os.listdir(self.staging_dir)):
+            shutil.rmtree(os.path.join(self.staging_dir, name),
+                          ignore_errors=True)
+        _fsync_dir(self.staging_dir)
+        committed = set(self._registry['points'])
+        if os.path.isdir(self.points_dir):
+            for name in os.listdir(self.points_dir):
+                if name not in committed:
+                    shutil.rmtree(os.path.join(self.points_dir, name),
+                                  ignore_errors=True)
+            _fsync_dir(self.points_dir)
+        # Also sweep objects orphaned by an interrupted retirement.
+        self._garbage_collect_locked()
+
+    # -- object store -----------------------------------------------------
+    def _object_path(self, digest_hex):
+        return os.path.join(self.objects_dir,
+                            _recovery_object_relative_path(digest_hex))
+
+    def _store_object(self, staging_plan, value):
+        """Place one value in the content-addressed store (deduped).
+
+        Returns its sha256 hex digest.  Identical bytes already stored by any
+        point cost no extra allocation.  Each staged object is also recorded
+        in ``staging_plan`` so an interrupted registration never orphans it
+        out of the garbage collector's reach.
+        """
+        digest_hex = hashlib.sha256(value).hexdigest()
+        final_path = self._object_path(digest_hex)
+        if not os.path.exists(final_path):
+            parent = os.path.dirname(final_path)
+            if not os.path.isdir(parent):
+                os.makedirs(parent)
+            tmp_path = os.path.join(parent, '.%s.tmp' % uuid.uuid4().hex)
+            with open(tmp_path, 'wb') as fobj:
+                view = memoryview(value)
+                while view:
+                    written = fobj.write(view)
+                    if not written:
+                        raise IOError('short write storing recovery object')
+                    view = view[written:]
+                fobj.flush()
+                os.fsync(fobj.fileno())
+            os.replace(tmp_path, final_path)
+            _fsync_dir(parent)
+        staging_plan.write(digest_hex.encode('ascii') + b'\n')
+        staging_plan.flush()
+        os.fsync(staging_plan.fileno())
+        return digest_hex
+
+    def _read_object(self, digest_hex):
+        path = self._object_path(digest_hex)
+        with open(path, 'rb') as fobj:
+            return fobj.read()
+
+    def _reachable_digests_locked(self):
+        reachable = set()
+        for point in self._registry['points'].values():
+            for entry in point['entries']:
+                reachable.add(entry[3])
+        return reachable
+
+    def _garbage_collect_locked(self):
+        """Unlink objects no longer referenced by any committed point."""
+        reachable = self._reachable_digests_locked()
+        if not os.path.isdir(self.objects_dir):
+            return
+        for bucket in os.listdir(self.objects_dir):
+            bucket_path = os.path.join(self.objects_dir, bucket)
+            if not os.path.isdir(bucket_path):
+                continue
+            for sub in list(os.listdir(bucket_path)):
+                sub_path = os.path.join(bucket_path, sub)
+                if not os.path.isdir(sub_path):
+                    continue
+                for digest in list(os.listdir(sub_path)):
+                    if digest in reachable:
+                        continue
+                    try:
+                        os.unlink(os.path.join(sub_path, digest))
+                    except OSError:
+                        pass
+                try:
+                    if not os.listdir(sub_path):
+                        os.rmdir(sub_path)
+                except OSError:
+                    pass
+            try:
+                if not os.listdir(bucket_path):
+                    os.rmdir(bucket_path)
+            except OSError:
+                pass
+        _fsync_dir(self.objects_dir)
+
+    # -- registration -----------------------------------------------------
+    def register(self, transaction, name):
+        """Register ``transaction``'s point-in-time state as ``name``.
+
+        ``transaction`` is a still-open :class:`ReadTransaction` from the
+        source library.  The name is unique within this backup directory; a
+        duplicate request raises :class:`RecoveryPointExists` and the existing
+        point stays fully usable.  The capture is driven through the
+        transaction itself, so it always reflects that transaction's open
+        time even if keys are overwritten or deleted while the backup runs
+        and even while a source merge is in progress.
+        """
+        name_bytes = _normalize_recovery_name(name)
+        name_key = name_bytes.decode('utf-8', 'surrogateescape')
+        seq = getattr(transaction, 'seq', None)
+        if seq is None or not hasattr(transaction, 'keys') or \
+                not hasattr(transaction, 'get'):
+            raise ValueError(
+                'transaction must be an open Tritcask read-only transaction')
+        with self._lock:
+            if self._closed:
+                raise RecoveryError('recovery store is closed')
+            self._acquire_store_lock(shared=False)
+            try:
+                # Re-read the registry so a point committed by another
+                # process after this store opened is honored.
+                self._load_registry_locked()
+                if name_key in self._registry['points']:
+                    raise RecoveryPointExists(
+                        'recovery point already exists: %r' % (name_bytes,))
+                staging = os.path.join(self.staging_dir, uuid.uuid4().hex)
+                os.makedirs(staging)
+                plan_path = os.path.join(staging, RECOVERY_PLAN_FILENAME)
+                plan = open(plan_path, 'a+b')
+                manifest_entries = []
+                try:
+                    # Snapshot the key set from the pinned transaction first;
+                    # all reads below resolve at the same pinned sequence.
+                    key_ids = list(transaction.keys())
+                    for row_type, key in key_ids:
+                        value = transaction.get(row_type, key)
+                        digest_hex = self._store_object(plan, value)
+                        manifest_entries.append(
+                            (int(row_type), bytes(key), len(value),
+                             digest_hex))
+                    point = {'seq': int(seq),
+                             'entries': manifest_entries}
+                    blob = _encode_recovery_manifest(point)
+                    point_dir = os.path.join(self.points_dir, name_key)
+                    if os.path.exists(point_dir):
+                        # A leftover with this name means a prior attempt did
+                        # not finish; it is not a committed point (checked
+                        # above), so replace it from scratch.
+                        shutil.rmtree(point_dir, ignore_errors=True)
+                    os.makedirs(point_dir)
+                    manifest_path = os.path.join(
+                        point_dir, RECOVERY_MANIFEST_FILENAME)
+                    manifest_tmp = manifest_path + '.tmp'
+                    with open(manifest_tmp, 'wb') as fobj:
+                        fobj.write(blob)
+                        fobj.flush()
+                        os.fsync(fobj.fileno())
+                    os.replace(manifest_tmp, manifest_path)
+                    _fsync_dir(point_dir)
+                    _fsync_dir(self.points_dir)
+                    # The atomic registry replacement is the commit point.
+                    # Once this lands the point survives even if the reply is
+                    # lost; before it the capture is invisible staging data.
+                    self._registry['points'][name_key] = {
+                        'name': name_key,
+                        'seq': int(seq),
+                        'entries': list(manifest_entries)}
+                    self._save_registry_locked()
+                    self._registration_committed()
+                except BaseException:
+                    plan.close()
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
+                else:
+                    plan.close()
+                    shutil.rmtree(staging, ignore_errors=True)
+                    _fsync_dir(self.staging_dir)
+                logger.info('Registered recovery point %r (seq=%d, %d '
+                            'record(s)) in %s', name_bytes, seq,
+                            len(manifest_entries), self.backup_dir)
+                return name_bytes
+            finally:
+                self._release_store_lock()
+
+    def _registration_committed(self):
+        """Hook for crash tests: the point is durable at this moment."""
+
+    # -- listing / inspection --------------------------------------------
+    def list_points(self):
+        """Return the sorted names (bytes) of all committed recovery points."""
+        with self._lock:
+            self._acquire_store_lock(shared=True)
+            try:
+                self._load_registry_locked()
+                return sorted(name.encode('utf-8', 'surrogateescape')
+                              for name in self._registry['points'])
+            finally:
+                self._release_store_lock()
+
+    # Descriptive aliases.
+    list = list_points
+    list_recovery_points = list_points
+    recovery_points = list_points
+    point_names = list_points
+
+    def point_info(self, name):
+        """Return ``{'name', 'seq', 'entries'}`` for one committed point."""
+        name_bytes = _normalize_recovery_name(name)
+        name_key = name_bytes.decode('utf-8', 'surrogateescape')
+        with self._lock:
+            self._acquire_store_lock(shared=True)
+            try:
+                self._load_registry_locked()
+                point = self._registry['points'].get(name_key)
+                if point is None:
+                    raise RecoveryPointNotFound(name_bytes)
+                return {
+                    'name': name_bytes,
+                    'seq': int(point['seq']),
+                    'entries': [tuple(entry) for entry in point['entries']],
+                }
+            finally:
+                self._release_store_lock()
+
+    def point_seq(self, name):
+        """Return the pinned commit sequence of one recovery point."""
+        return self.point_info(name)['seq']
+
+    def contains(self, name):
+        """Return whether a committed recovery point named ``name`` exists."""
+        try:
+            self.point_info(name)
+        except RecoveryPointNotFound:
+            return False
+        return True
+
+    __contains__ = contains
+
+    # -- restore ----------------------------------------------------------
+    def restore(self, name, target_dir):
+        """Materialize recovery point ``name`` into an empty directory.
+
+        The target is created if missing but must otherwise contain no files.
+        After the call it holds an ordinary :class:`Tritcask` library whose
+        official records match the registered transaction one-to-one
+        (category, binary key and value, including the partial rewrites
+        visible then and excluding every record deleted before then), and it
+        can be opened and read/written without the source library or any
+        other point.
+        """
+        name_bytes = _normalize_recovery_name(name)
+        name_key = name_bytes.decode('utf-8', 'surrogateescape')
+        with self._lock:
+            if self._closed:
+                raise RecoveryError('recovery store is closed')
+            self._acquire_store_lock(shared=True)
+            try:
+                self._load_registry_locked()
+                point = self._registry['points'].get(name_key)
+                if point is None:
+                    raise RecoveryPointNotFound(name_bytes)
+                if os.path.exists(target_dir):
+                    if not os.path.isdir(target_dir):
+                        raise RecoveryDirectoryError(
+                            'restore target is not a directory: %r'
+                            % (target_dir,))
+                    if os.listdir(target_dir):
+                        raise RecoveryDirectoryError(
+                            'restore target directory is not empty: %r'
+                            % (target_dir,))
+                else:
+                    os.makedirs(target_dir)
+                # A fresh, merge-free library: every restored record is one
+                # ordinary official put, so patches/deletes from the source
+                # are already materialized (and no patch WAL is needed).
+                restored = Tritcask(target_dir, auto_merge=False)
+                try:
+                    manifest_path = os.path.join(
+                        self.points_dir, name_key,
+                        RECOVERY_MANIFEST_FILENAME)
+                    with open(manifest_path, 'rb') as fobj:
+                        _seq, manifest_entries = _decode_recovery_manifest(
+                            fobj.read())
+                    for row_type, key, value_len, digest_hex \
+                            in manifest_entries:
+                        value = self._read_object(digest_hex)
+                        if len(value) != value_len:
+                            raise RecoveryError(
+                                'stored object %s is truncated' % digest_hex)
+                        if hashlib.sha256(value).hexdigest() != digest_hex:
+                            raise RecoveryError(
+                                'stored object %s failed its checksum'
+                                % digest_hex)
+                        restored.put(row_type, key, value)
+                    restored.shutdown()
+                except BaseException:
+                    try:
+                        restored.shutdown()
+                    except Exception:
+                        pass
+                    raise
+                logger.info('Restored recovery point %r into %s (%d '
+                            'record(s))', name_bytes, target_dir,
+                            len(manifest_entries))
+                return os.path.abspath(target_dir)
+            finally:
+                self._release_store_lock()
+
+    # Aliases matching the "恢复" wording.
+    recover = restore
+    restore_point = restore
+    recover_point = restore
+    materialize = restore
+
+    # -- retirement -------------------------------------------------------
+    def retire(self, name):
+        """Permanently remove recovery point ``name`` and its exclusive data.
+
+        The registry entry (and point directory) are removed and fsynced
+        before any object is unlinked, so a crash while retiring leaves every
+        other point complete and restorable; on reopen the orphaned objects
+        of the retired point are swept.  Raises
+        :class:`RecoveryPointNotFound` if the name is unknown.
+        """
+        name_bytes = _normalize_recovery_name(name)
+        name_key = name_bytes.decode('utf-8', 'surrogateescape')
+        with self._lock:
+            if self._closed:
+                raise RecoveryError('recovery store is closed')
+            self._acquire_store_lock(shared=False)
+            try:
+                self._load_registry_locked()
+                if name_key not in self._registry['points']:
+                    raise RecoveryPointNotFound(name_bytes)
+                # 1. Durably unpublish the point.  After this replacement a
+                #    reopen can no longer list or restore it, while all other
+                #    points keep their entries untouched.
+                del self._registry['points'][name_key]
+                self._save_registry_locked()
+                self._retirement_unpublished()
+                # 2. Remove its manifest directory.
+                point_dir = os.path.join(self.points_dir, name_key)
+                shutil.rmtree(point_dir, ignore_errors=True)
+                _fsync_dir(self.points_dir)
+                # 3. Only now release the bytes nobody references anymore.
+                self._garbage_collect_locked()
+                logger.info('Retired recovery point %r from %s',
+                            name_bytes, self.backup_dir)
+                return name_bytes
+            finally:
+                self._release_store_lock()
+
+    def _retirement_unpublished(self):
+        """Hook for crash tests: the point name is already durably gone."""
+
+    # Aliases matching the "淘汰" wording.
+    delete_point = retire
+    remove_point = retire
+    drop_point = retire
+    expire_point = retire
+    evict_point = retire
+    prune_point = retire
+    destroy_point = retire
+
+    def __repr__(self):
+        return '<RecoveryStore %r points=%r>' % (
+            self.backup_dir, self.list_points())
+
+
+# Module-level convenience functions: one backup directory, one call each.
+
+def register_recovery_point(transaction, backup_dir, name):
+    """Register ``transaction`` as point ``name`` in ``backup_dir``."""
+    store = RecoveryStore(backup_dir)
+    try:
+        return store.register(transaction, name)
+    finally:
+        store.close()
+
+
+def list_recovery_points(backup_dir):
+    """List the committed recovery point names inside ``backup_dir``."""
+    store = RecoveryStore(backup_dir)
+    try:
+        return store.list_points()
+    finally:
+        store.close()
+
+
+def restore_recovery_point(backup_dir, name, target_dir):
+    """Restore point ``name`` from ``backup_dir`` to ``target_dir``."""
+    store = RecoveryStore(backup_dir)
+    try:
+        return store.restore(name, target_dir)
+    finally:
+        store.close()
+
+
+def retire_recovery_point(backup_dir, name):
+    """Retire recovery point ``name`` from ``backup_dir``."""
+    store = RecoveryStore(backup_dir)
+    try:
+        return store.retire(name)
+    finally:
+        store.close()
 
 
 class TritcaskShelf(DictMixin, object):
